@@ -360,6 +360,10 @@ jobs:
               }
 
               WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+              // Turns off iOS text selection for the page, which is what shows the magnifier on a double tap and hold.
+              if ([config.preferences respondsToSelector:@selector(setTextInteractionEnabled:)]) {
+                  config.preferences.textInteractionEnabled = NO;
+              }
               config.allowsInlineMediaPlayback = YES;
               config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
 
@@ -373,6 +377,7 @@ jobs:
                    "document.addEventListener('contextmenu',function(e){e.preventDefault();},true);"
                    "document.addEventListener('selectstart',function(e){var t=e.target;if(t&&t.tagName&&/INPUT|TEXTAREA/.test(t.tagName)){return;}e.preventDefault();},true);"
                    "document.addEventListener('gesturestart',function(e){e.preventDefault();},true);"
+                   "document.addEventListener('dblclick',function(e){e.preventDefault();},true);"
                    "})();";
               WKUserScript *script = [[WKUserScript alloc] initWithSource:js
                                                             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -402,6 +407,8 @@ jobs:
               self.web.scrollView.minimumZoomScale = 1.0;
               self.web.scrollView.maximumZoomScale = 1.0;
               [self.view addSubview:self.web];
+              // iOS adds these gestures back from time to time, so switch them off again every second.
+              [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(gestureTick) userInfo:nil repeats:YES];
 
               NSString *urlString = [NSString stringWithFormat:@"http://127.0.0.1:%u%@", (unsigned)kPort, self.startPath];
               NSURL *url = [NSURL URLWithString:urlString];
@@ -415,10 +422,16 @@ jobs:
                   BOOL longPress = [g isKindOfClass:[UILongPressGestureRecognizer class]];
                   BOOL multiTap = [g isKindOfClass:[UITapGestureRecognizer class]] && ((UITapGestureRecognizer *)g).numberOfTapsRequired >= 2;
                   BOOL named = [name containsString:@"Loupe"] || [name containsString:@"DoubleTap"] ||
-                               [name containsString:@"TextTap"] || [name containsString:@"Highlight"];
+                               [name containsString:@"TextTap"] || [name containsString:@"Highlight"] ||
+                               [name containsString:@"Selection"] || [name containsString:@"TextInteraction"] ||
+                               [name containsString:@"Magnif"] || [name containsString:@"Preview"];
                   if (longPress || multiTap || named) g.enabled = NO;
               }
               for (UIView *sub in view.subviews) [self killExtraGestures:sub];
+          }
+
+          - (void)gestureTick {
+              if (self.web) [self killExtraGestures:self.web];
           }
 
           - (void)viewDidLayoutSubviews {
@@ -1151,6 +1164,20 @@ jobs:
             }
 
             var seenSplash = 0;
+            // Changes "Browser Edition" into "3" so the title reads "Guitar Hero 3".
+            function retitle(el) {
+              el.setAttribute('data-offc', '1');
+              for (var n = el.firstChild; n; n = n.nextSibling) {
+                if (n.nodeType === 3 && /browser\s*edition/i.test(n.nodeValue)) {
+                  n.nodeValue = n.nodeValue.replace(/\s*browser\s*edition/i, /guitar\s*hero/i.test(n.nodeValue) ? ' 3' : '3');
+                }
+              }
+              if (/^\s*3\s*$/.test(ownText(el))) {
+                el.style.setProperty('display', 'inline', 'important');
+                el.style.setProperty('font-size', '1em', 'important');
+              }
+              if (/browser\s*edition/i.test(document.title)) document.title = document.title.replace(/\s*browser\s*edition/i, ' 3');
+            }
             function scan() {
               var root = document.body;
               if (!root) return;
@@ -1176,7 +1203,7 @@ jobs:
                 }
                 // the "Guitar Hero Browser Edition" title text
                 if (text && text.length <= 80 && SPLASH.test(text)) {
-                  hide(el);
+                  retitle(el);
                   seenSplash++;
                   continue;
                 }
