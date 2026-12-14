@@ -389,6 +389,117 @@ jobs:
           python3 patch_game.py site/index.html | tee patch.log
           { echo; echo "## Game page patches"; echo; sed 's/^/- /' patch.log; } >> "$GITHUB_STEP_SUMMARY" || true
 
+      - name: Portrait menus (main menu and set list)
+        run: |
+          set -euo pipefail
+          cd work
+          test -f site/index.html
+          cat > patch_portrait.py <<'__END_PATCH_PORTRAIT__'
+          import sys
+          path = sys.argv[1]
+          s = open(path, encoding='utf-8').read()
+          ANCHOR = "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);"
+          NEEDS = ['function uiFrame()', 'function drawMain(', 'function drawSetlistGH(', 'function gmPills(']
+          PORTRAIT = r"""
+          (function () { try {
+          const PF = { on: false, pass: null, lay: null, pills: null, safe: { t: 0, b: 0, k: '' } };
+          const pfUiFrame = uiFrame, pfOrigPills = gmPills, pfDrawMain = drawMain, pfDrawSetlistGH = drawSetlistGH;
+          function pfPortrait() { return view.H > view.W * 1.05; }
+          function pfSafe() { // the notch and home-bar sizes in CSS pixels, read once per screen size
+            const k = view.W + 'x' + view.H;
+            if (PF.safe.k !== k) {
+              let t = 0, b = 0;
+              try {
+                const d = document.createElement('div');
+                d.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)';
+                document.body.appendChild(d); const cs = getComputedStyle(d); t = parseFloat(cs.paddingTop) || 0; b = parseFloat(cs.paddingBottom) || 0; d.remove();
+              } catch (e) {}
+              PF.safe = { t: Math.min(t, view.H * 0.1), b: Math.min(b, view.H * 0.06), k };
+            }
+            return PF.safe;
+          }
+          // the portrait layouts only change where the game's own stage is drawn: uiFrame() hands back a different placing while one of them is drawing
+          uiFrame = function () {
+            if (PF.pass) {
+              const d = view.dpr, W = view.W, H = view.H; let sc, ox, oy, vb;
+              if (PF.pass === 'list') { // the set list: scaled to the width of its paper, filling the screen downwards
+                sc = W / 950; ox = W / 2 - 625 * sc; oy = Math.max(0, pfSafe().t - 20);
+                vb = { l: -ox / sc, r: (W - ox) / sc, t: -oy / sc, b: (H - oy) / sc };
+              } else { // the main menu: its two pages, the left one (logo) above the right one (menu words)
+                const L = PF.lay; sc = L.s;
+                if (PF.pass === 'top') { ox = L.x0; oy = L.yT; } else { ox = L.x0 - 640 * L.s; oy = L.yB; }
+                vb = { l: 0, r: 1280, t: 0, b: 720 };
+              }
+              UI.tf = { sc, ox, oy }; g2.setTransform(d * sc, 0, 0, d * sc, d * ox, d * oy); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+              return vb;
+            }
+            return pfUiFrame.apply(this, arguments);
+          };
+          gmPills = function () { if (PF.on) { PF.pills = Array.prototype.slice.call(arguments); return; } return pfOrigPills.apply(this, arguments); }; // while a portrait layout draws, the helper pills wait and are placed along the bottom edge afterwards
+          function pfPillW(list, gap) { // the width the game's pill row takes, in stage units (the same sums as gmPills)
+            const F = skin.menu.f, S = 0.4, endW = 50; gap = gap || 150; if (!F.title || !list.length) return 0; let max = 0;
+            for (const it of list) {
+              let tx = 50 * S, tsx = 1.1 * S; const dm = gmDims(F.title, it[0], tsx, tsx); let w = dm.w;
+              if (w > 100) { const f = gmFit(F.title, it[0], tsx, tsx, 50, dm.h * S); tsx = f[0]; w = gmDims(F.title, it[0], tsx, tsx).w; }
+              if (it[1] === 'strumbar' || it[1] === 'start') tx += 50 * S;
+              max = Math.max(max, tx + w + 10 * S);
+            }
+            const n = list.length; if ((max + S * endW * 2) * n + gap * S * (n - 1) > 925) max = (925 - gap * S * (n - 1)) / n - S * endW * 2;
+            return n * max + gap * S * (n - 1) + 2 * S * endW;
+          }
+          function pfPillsDraw() {
+            const a = PF.pills; PF.pills = null; if (!a || !a[0] || !a[0].length || !skin || !skin.menu || !skin.menu.f.title) return;
+            const list = a[0], W = view.W, H = view.H, d = view.dpr, base = 0.8, maxW = W - 16, rows = [];
+            if (pfPillW(list, a[3]) * base <= maxW || list.length < 4) rows.push(list); else { const h = Math.ceil(list.length / 2); rows.push(list.slice(0, h), list.slice(h)); }
+            let bottom = H - Math.max(pfSafe().b, 6) - 8;
+            for (let r = rows.length - 1; r >= 0; r--) {
+              const w = pfPillW(rows[r], a[3]), sp = Math.min(base, maxW / Math.max(1, w)), top = bottom - 40 * sp;
+              g2.save(); g2.setTransform(d * sp, 0, 0, d * sp, d * (W / 2 - 640 * sp), d * (top - 647 * sp)); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+              try { pfOrigPills(rows[r], a[1], a[2], a[3]); } finally { g2.restore(); }
+              bottom = top - 6;
+            }
+          }
+          drawMain = function (perf) {
+            if (!pfPortrait()) return pfDrawMain.apply(this, arguments);
+            try { return pfMain.call(this, perf); } catch (e) { PF.pass = null; PF.on = false; return pfDrawMain.apply(this, arguments); }
+          };
+          function pfMain(perf) {
+            const W = view.W, H = view.H, d = view.dpr, s = Math.min(W / 640, H / 1140), total = 1440 * s, yT = total >= H ? H - total : (H - total) / 2;
+            PF.lay = { s, x0: (W - 640 * s) / 2, pw: 640 * s, yT, yB: yT + 720 * s }; PF.on = true; PF.pills = null;
+            try {
+              g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over'; g2.fillStyle = '#000'; g2.fillRect(0, 0, W, H); g2.restore();
+              for (const pass of ['top', 'bottom']) { // the same drawing twice, each time showing one page; the menu words and their touch areas belong to the lower page
+                const L = PF.lay, y0 = pass === 'top' ? L.yT : L.yB, a = Math.max(0, y0), z = Math.min(H, y0 + 720 * L.s);
+                if (z <= a) continue;
+                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.beginPath(); g2.rect(L.x0, a, L.pw, z - a); g2.clip();
+                PF.pass = pass;
+                try { pfDrawMain.call(this, perf); } finally { PF.pass = null; g2.restore(); }
+              }
+              pfPillsDraw();
+            } finally { PF.pass = null; PF.on = false; }
+          }
+          drawSetlistGH = function (perf) {
+            if (!pfPortrait()) return pfDrawSetlistGH.apply(this, arguments);
+            try {
+              PF.on = true; PF.pills = null; PF.pass = 'list';
+              try { pfDrawSetlistGH.call(this, perf); } finally { PF.pass = null; }
+              pfPillsDraw();
+            } catch (e) { PF.on = false; PF.pass = null; return pfDrawSetlistGH.apply(this, arguments); } finally { PF.on = false; }
+          };
+          } catch (e) { console.log('portrait menus off: ' + e); } })();
+          """
+          missing = [n for n in NEEDS if s.count(n) != 1]
+          if s.count(ANCHOR) != 1 or missing:
+              print('WARNING: portrait menus not added (anchor found %d, missing %s)' % (s.count(ANCHOR), missing))
+          else:
+              s = s.replace(ANCHOR, PORTRAIT + ANCHOR)
+              open(path, 'w', encoding='utf-8').write(s)
+              print('patched: portrait main menu and set list')
+
+          __END_PATCH_PORTRAIT__
+          python3 patch_portrait.py site/index.html | tee patch_portrait.log
+          { echo; echo "## Portrait menus"; echo; sed 's/^/- /' patch_portrait.log; } >> "$GITHUB_STEP_SUMMARY" || true
+
       - name: Write the iPhone app
         run: |
           set -euo pipefail
