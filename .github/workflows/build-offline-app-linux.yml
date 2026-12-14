@@ -361,8 +361,8 @@ jobs:
 
               WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
               // Turns off iOS text selection for the page, which is what shows the magnifier on a double tap and hold.
-              if ([config.preferences respondsToSelector:@selector(setTextInteractionEnabled:)]) {
-                  config.preferences.textInteractionEnabled = NO;
+              if ([config.preferences respondsToSelector:NSSelectorFromString(@"setTextInteractionEnabled:")]) {
+                  [config.preferences setValue:@NO forKey:@"textInteractionEnabled"];
               }
               config.allowsInlineMediaPlayback = YES;
               config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
