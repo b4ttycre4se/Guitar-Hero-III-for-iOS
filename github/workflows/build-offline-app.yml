@@ -1,0 +1,507 @@
+name: Build offline web app IPA
+
+# Copies a website INTO an iPhone app, so it runs with no internet.
+# The app starts a tiny server on the phone (127.0.0.1) and loads the site from it.
+# Anything the build missed is fetched once and saved on the phone, then works offline.
+
+on:
+  workflow_dispatch:
+    inputs:
+      site_url:
+        description: Page to start from
+        default: https://gh3.thediaryofchris.net/index.html
+      app_name:
+        description: App name on the home screen
+        default: GH3 Offline
+      bundle_id:
+        description: Bundle ID (keep it the same when updating)
+        default: com.personal.gh3offline
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      SITE_URL: ${{ inputs.site_url }}
+      APP_NAME: ${{ inputs.app_name }}
+      BUNDLE_ID: ${{ inputs.bundle_id }}
+    steps:
+      - name: Tool versions
+        run: |
+          node --version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun swiftc --version
+
+      - name: Copy the website (headless browser records every file it loads)
+        run: |
+          mkdir -p work && cd work
+          cat > crawl.js <<'EOF'
+          const { chromium, devices } = require('playwright');
+          const fs = require('fs');
+          const path = require('path');
+
+          const startUrl = new URL(process.env.SITE_URL);
+          const origin = startUrl.origin;
+          const startPath = startUrl.pathname + startUrl.search;
+          const KEEP = ['content-type', 'cross-origin-opener-policy', 'cross-origin-embedder-policy', 'cross-origin-resource-policy'];
+          const files = {};
+          const external = {};
+
+          function decode(p) {
+            try { return decodeURIComponent(p); } catch (e) { return p; }
+          }
+          function toRel(p) {
+            let q = p;
+            if (q.endsWith('/')) q += 'index.html';
+            return q.split('/').filter(s => s && s !== '.' && s !== '..').join('/');
+          }
+
+          (async () => {
+            const browser = await chromium.launch();
+            const context = await browser.newContext({ ...devices['iPhone 14 Pro Max landscape'] });
+            context.on('response', async (resp) => {
+              try {
+                const u = new URL(resp.url());
+                if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+                if (u.origin !== origin) { external[u.origin] = (external[u.origin] || 0) + 1; return; }
+                if (resp.status() !== 200) return;
+                const body = await resp.body();
+                const rel = toRel(decode(u.pathname));
+                if (!rel) return;
+                const out = path.join('site', rel);
+                fs.mkdirSync(path.dirname(out), { recursive: true });
+                fs.writeFileSync(out, body);
+                const h = resp.headers();
+                const keep = {};
+                for (const k of KEEP) { if (h[k]) keep[k] = h[k]; }
+                files['/' + rel] = keep;
+              } catch (e) { /* redirects and aborted requests have no body */ }
+            });
+
+            const page = await context.newPage();
+            try {
+              await page.goto(origin + startPath, { waitUntil: 'networkidle', timeout: 120000 });
+            } catch (e) { console.log('Page load problem: ' + e.message); }
+            await page.waitForTimeout(30000);
+            await browser.close();
+
+            const list = Object.keys(files);
+            const startRel = '/' + toRel(decode(startUrl.pathname));
+            if (!files[startRel]) {
+              console.error('The start page was not saved: ' + startRel);
+              process.exit(1);
+            }
+
+            let total = 0;
+            const sizes = list.map(f => {
+              const n = fs.statSync(path.join('site', f)).size;
+              total += n;
+              return [f, n];
+            }).sort((a, b) => b[1] - a[1]);
+
+            const host = startUrl.host;
+            const textExt = /\.(js|mjs|html|htm|css|json|webmanifest)$/i;
+            const absRefs = [];
+            for (const f of list) {
+              if (!textExt.test(f)) continue;
+              const text = fs.readFileSync(path.join('site', f), 'utf8');
+              const n = text.split(host).length - 1;
+              if (n > 0) absRefs.push([f, n]);
+            }
+
+            fs.writeFileSync('manifest.json', JSON.stringify({ origin: origin, files: files }));
+            fs.writeFileSync('site-info.json', JSON.stringify({ origin: origin, start: startPath }));
+
+            const mb = n => (n / 1048576).toFixed(1) + ' MB';
+            let md = '## Website copy\n\n';
+            md += 'Files saved: **' + list.length + '** (' + mb(total) + ')\n\n';
+            md += 'Biggest files:\n\n';
+            for (const s of sizes.slice(0, 12)) md += '- ' + s[0] + ' (' + mb(s[1]) + ')\n';
+            md += '\nOther sites the page used (NOT copied, these need internet):\n\n';
+            const ext = Object.keys(external);
+            md += ext.length ? ext.map(e => '- ' + e + ' (' + external[e] + ' requests)').join('\n') + '\n' : '- none\n';
+            md += '\nFiles that mention ' + host + ' inside their code (may still call the live site):\n\n';
+            md += absRefs.length ? absRefs.slice(0, 12).map(a => '- ' + a[0] + ' x' + a[1]).join('\n') + '\n' : '- none\n';
+            fs.writeFileSync('report.md', md);
+            console.log(md);
+          })();
+          EOF
+          npm init -y > /dev/null
+          npm install playwright@1.49.1 --no-audit --no-fund
+          npx playwright install chromium
+          node crawl.js
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the iPhone app
+        run: |
+          cd work
+          cat > main.swift <<'EOF'
+          import SwiftUI
+          import WebKit
+          import AVFoundation
+          import Network
+
+          let siteOrigin = "__ORIGIN__"
+          let sitePort: UInt16 = 8777
+
+          // Tiny web server that lives inside the app (127.0.0.1 only).
+          final class LocalServer {
+              static let shared = LocalServer()
+              var startError: String?
+              private var listener: NWListener?
+              private let listenQueue = DispatchQueue(label: "app.server.listen")
+              private var manifest: [String: [String: String]] = [:]
+              private let bundleSite = Bundle.main.bundleURL.appendingPathComponent("site")
+              private let cacheSite: URL = {
+                  let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                  let dir = base.appendingPathComponent("sitecache")
+                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  return dir
+              }()
+
+              func start() {
+                  if let d = try? Data(contentsOf: Bundle.main.bundleURL.appendingPathComponent("manifest.json")),
+                     let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                     let f = j["files"] as? [String: [String: String]] {
+                      manifest = f
+                  }
+                  do {
+                      let params = NWParameters.tcp
+                      params.requiredInterfaceType = .loopback
+                      let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: sitePort)!)
+                      let sem = DispatchSemaphore(value: 0)
+                      l.stateUpdateHandler = { [weak self] state in
+                          switch state {
+                          case .ready:
+                              sem.signal()
+                          case .failed(let e):
+                              self?.startError = "Server failed: \(e)"
+                              sem.signal()
+                          default:
+                              break
+                          }
+                      }
+                      l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+                      l.start(queue: listenQueue)
+                      listener = l
+                      if sem.wait(timeout: .now() + 5) == .timedOut { startError = "Server start timed out" }
+                  } catch {
+                      startError = "Server error: \(error)"
+                  }
+              }
+
+              private func accept(_ c: NWConnection) {
+                  c.start(queue: .global(qos: .userInitiated))
+                  readRequest(c, buffer: Data())
+              }
+
+              private func readRequest(_ c: NWConnection, buffer: Data) {
+                  c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+                      guard let self = self else { c.cancel(); return }
+                      var buf = buffer
+                      if let d = data { buf.append(d) }
+                      if let r = buf.range(of: Data("\r\n\r\n".utf8)) {
+                          let head = String(decoding: buf[buf.startIndex..<r.lowerBound], as: UTF8.self)
+                          self.handle(c, head: head)
+                      } else if error != nil || isComplete || buf.count > 65536 {
+                          c.cancel()
+                      } else {
+                          self.readRequest(c, buffer: buf)
+                      }
+                  }
+              }
+
+              private func cors() -> [String: String] {
+                  return ["access-control-allow-origin": "*",
+                          "access-control-allow-methods": "GET, HEAD, OPTIONS",
+                          "access-control-allow-headers": "*"]
+              }
+
+              private func handle(_ c: NWConnection, head: String) {
+                  let lines = head.components(separatedBy: "\r\n")
+                  let parts = (lines.first ?? "").split(separator: " ")
+                  if parts.count < 2 { send(c, 400, [:], Data()); return }
+                  let method = String(parts[0])
+                  let target = String(parts[1])
+                  var req: [String: String] = [:]
+                  for line in lines.dropFirst() {
+                      if let i = line.firstIndex(of: ":") {
+                          let k = line[..<i].lowercased()
+                          let v = line[line.index(after: i)...].trimmingCharacters(in: .whitespaces)
+                          req[k] = v
+                      }
+                  }
+                  if method == "OPTIONS" { send(c, 204, cors(), Data()); return }
+                  if method != "GET" && method != "HEAD" { send(c, 405, [:], Data()); return }
+
+                  var path = target
+                  if let q = path.firstIndex(of: "?") { path = String(path[..<q]) }
+                  path = path.removingPercentEncoding ?? path
+                  if path.hasSuffix("/") { path += "index.html" }
+                  if path.contains("..") || !path.hasPrefix("/") { send(c, 400, [:], Data()); return }
+
+                  guard let found = load(path: path, target: target) else {
+                      send(c, 404, cors(), Data("Not found".utf8))
+                      return
+                  }
+                  let data = found.0
+                  var out = cors()
+                  for (k, v) in found.1 { out[k] = v }
+                  if out["content-type"] == nil { out["content-type"] = mime(path) }
+                  out["accept-ranges"] = "bytes"
+
+                  var status = 200
+                  var body = data
+                  if let range = req["range"], range.hasPrefix("bytes=") {
+                      let total = data.count
+                      let bits = range.dropFirst(6).components(separatedBy: "-")
+                      if bits.count == 2 {
+                          var start = Int(bits[0])
+                          var end = Int(bits[1])
+                          if start == nil, let n = end {
+                              start = max(0, total - n)
+                              end = total - 1
+                          }
+                          let s = start ?? 0
+                          let e = min(end ?? (total - 1), total - 1)
+                          if s <= e && s < total {
+                              body = data.subdata(in: s..<(e + 1))
+                              status = 206
+                              out["content-range"] = "bytes \(s)-\(e)/\(total)"
+                          } else {
+                              send(c, 416, ["content-range": "bytes */\(total)"], Data())
+                              return
+                          }
+                      }
+                  }
+                  send(c, status, out, body, head: method == "HEAD")
+              }
+
+              // 1) files bundled at build time, 2) files saved on the phone earlier, 3) fetch live once and save.
+              private func load(path: String, target: String) -> (Data, [String: String])? {
+                  let rel = String(path.dropFirst())
+                  let bundled = bundleSite.appendingPathComponent(rel)
+                  if let d = try? Data(contentsOf: bundled, options: .mappedIfSafe) {
+                      return (d, manifest[path] ?? [:])
+                  }
+                  let cached = cacheSite.appendingPathComponent(rel)
+                  if let d = try? Data(contentsOf: cached, options: .mappedIfSafe) {
+                      var meta: [String: String] = [:]
+                      let metaURL = URL(fileURLWithPath: cached.path + ".__meta")
+                      if let m = try? Data(contentsOf: metaURL),
+                         let j = try? JSONSerialization.jsonObject(with: m) as? [String: String] {
+                          meta = j
+                      }
+                      return (d, meta)
+                  }
+                  guard let remote = fetchRemote(target) else { return nil }
+                  try? FileManager.default.createDirectory(at: cached.deletingLastPathComponent(), withIntermediateDirectories: true)
+                  try? remote.0.write(to: cached)
+                  if let m = try? JSONSerialization.data(withJSONObject: remote.1) {
+                      try? m.write(to: URL(fileURLWithPath: cached.path + ".__meta"))
+                  }
+                  return remote
+              }
+
+              private func fetchRemote(_ target: String) -> (Data, [String: String])? {
+                  guard let url = URL(string: siteOrigin + target) else { return nil }
+                  var result: (Data, [String: String])?
+                  let sem = DispatchSemaphore(value: 0)
+                  let task = URLSession.shared.dataTask(with: URLRequest(url: url, timeoutInterval: 30)) { data, resp, _ in
+                      if let d = data, let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                          var h: [String: String] = [:]
+                          let keep = ["content-type", "cross-origin-opener-policy", "cross-origin-embedder-policy", "cross-origin-resource-policy"]
+                          for (k, v) in http.allHeaderFields {
+                              if let ks = (k as? String)?.lowercased(), keep.contains(ks), let vs = v as? String {
+                                  h[ks] = vs
+                              }
+                          }
+                          result = (d, h)
+                      }
+                      sem.signal()
+                  }
+                  task.resume()
+                  _ = sem.wait(timeout: .now() + 35)
+                  return result
+              }
+
+              private func mime(_ path: String) -> String {
+                  let ext = (path as NSString).pathExtension.lowercased()
+                  switch ext {
+                  case "html", "htm": return "text/html; charset=utf-8"
+                  case "js", "mjs": return "text/javascript; charset=utf-8"
+                  case "css": return "text/css; charset=utf-8"
+                  case "json", "webmanifest": return "application/json"
+                  case "wasm": return "application/wasm"
+                  case "png": return "image/png"
+                  case "jpg", "jpeg": return "image/jpeg"
+                  case "gif": return "image/gif"
+                  case "webp": return "image/webp"
+                  case "svg": return "image/svg+xml"
+                  case "ico": return "image/x-icon"
+                  case "mp3": return "audio/mpeg"
+                  case "ogg": return "audio/ogg"
+                  case "wav": return "audio/wav"
+                  case "mp4": return "video/mp4"
+                  case "woff": return "font/woff"
+                  case "woff2": return "font/woff2"
+                  case "ttf": return "font/ttf"
+                  case "txt": return "text/plain; charset=utf-8"
+                  default: return "application/octet-stream"
+                  }
+              }
+
+              private func reason(_ s: Int) -> String {
+                  switch s {
+                  case 200: return "OK"
+                  case 204: return "No Content"
+                  case 206: return "Partial Content"
+                  case 400: return "Bad Request"
+                  case 404: return "Not Found"
+                  case 405: return "Method Not Allowed"
+                  case 416: return "Range Not Satisfiable"
+                  default: return "OK"
+                  }
+              }
+
+              private func send(_ c: NWConnection, _ status: Int, _ headers: [String: String], _ body: Data, head: Bool = false) {
+                  var text = "HTTP/1.1 \(status) \(reason(status))\r\n"
+                  for (k, v) in headers { text += "\(k): \(v)\r\n" }
+                  text += "content-length: \(body.count)\r\nconnection: close\r\n\r\n"
+                  var packet = Data(text.utf8)
+                  if !head { packet.append(body) }
+                  c.send(content: packet, completion: .contentProcessed({ _ in c.cancel() }))
+              }
+          }
+
+          @main
+          struct OfflineApp: App {
+              init() {
+                  try? AVAudioSession.sharedInstance().setCategory(.playback)
+                  try? AVAudioSession.sharedInstance().setActive(true)
+                  LocalServer.shared.start()
+              }
+              var body: some Scene {
+                  WindowGroup {
+                      ZStack {
+                          Color.black
+                          if let e = LocalServer.shared.startError {
+                              Text(e).foregroundColor(.white).padding()
+                          } else {
+                              Web()
+                          }
+                      }
+                      .ignoresSafeArea()
+                      .statusBarHidden()
+                      .persistentSystemOverlays(.hidden)
+                      .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
+                  }
+              }
+          }
+
+          struct Web: UIViewRepresentable {
+              func makeCoordinator() -> Coordinator { Coordinator() }
+
+              func makeUIView(context: Context) -> WKWebView {
+                  let config = WKWebViewConfiguration()
+                  config.allowsInlineMediaPlayback = true
+                  config.mediaTypesRequiringUserActionForPlayback = []
+
+                  // Stops text highlighting, the long-press menu and pinch zoom.
+                  let js = """
+                  (function(){
+                    var css='html,body,*{-webkit-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important;-webkit-tap-highlight-color:transparent!important}html,body{overscroll-behavior:none;touch-action:manipulation}input,textarea{-webkit-user-select:text!important;user-select:text!important}';
+                    function add(){var s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);}
+                    if(document.documentElement){add();}else{document.addEventListener('DOMContentLoaded',add);}
+                    document.addEventListener('contextmenu',function(e){e.preventDefault();},true);
+                    document.addEventListener('selectstart',function(e){var t=e.target;if(t&&t.tagName&&/INPUT|TEXTAREA/.test(t.tagName)){return;}e.preventDefault();},true);
+                    document.addEventListener('gesturestart',function(e){e.preventDefault();},true);
+                  })();
+                  """
+                  config.userContentController.addUserScript(
+                      WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+
+                  let view = WKWebView(frame: .zero, configuration: config)
+                  view.navigationDelegate = context.coordinator
+                  view.allowsLinkPreview = false
+                  view.scrollView.bounces = false
+                  view.scrollView.contentInsetAdjustmentBehavior = .never
+                  view.scrollView.pinchGestureRecognizer?.isEnabled = false
+                  view.isOpaque = false
+                  view.backgroundColor = .black
+                  view.scrollView.backgroundColor = .black
+                  if #available(iOS 16.4, *) { view.isInspectable = true }
+                  view.load(URLRequest(url: URL(string: "http://localhost:\(sitePort)__START__")!))
+                  return view
+              }
+
+              func updateUIView(_ view: WKWebView, context: Context) {}
+
+              final class Coordinator: NSObject, WKNavigationDelegate {
+                  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
+              }
+          }
+          EOF
+
+          cat > Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>App</string>
+            <key>CFBundleIdentifier</key><string>__BUNDLE_ID__</string>
+            <key>CFBundleName</key><string>__NAME__</string>
+            <key>CFBundleDisplayName</key><string>__NAME__</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>MinimumOSVersion</key><string>16.0</string>
+            <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+            <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+            <key>UILaunchScreen</key><dict/>
+            <key>UIRequiresFullScreen</key><true/>
+            <key>NSAppTransportSecurity</key>
+            <dict>
+              <key>NSAllowsLocalNetworking</key><true/>
+              <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+            </dict>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+          </dict></plist>
+          EOF
+
+          python3 - <<'EOF'
+          import json, os
+          from xml.sax.saxutils import escape
+          info = json.load(open('site-info.json'))
+          swift = open('main.swift').read()
+          swift = swift.replace('__ORIGIN__', info['origin']).replace('__START__', info['start'])
+          open('main.swift', 'w').write(swift)
+          plist = open('Info.plist').read()
+          plist = plist.replace('__NAME__', escape(os.environ['APP_NAME'])).replace('__BUNDLE_ID__', escape(os.environ['BUNDLE_ID']))
+          open('Info.plist', 'w').write(plist)
+          EOF
+
+      - name: Compile and package the IPA
+        run: |
+          set -euo pipefail
+          cd work
+          APP="Payload/App.app"
+          mkdir -p "$APP"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -target arm64-apple-ios16.0 -parse-as-library -O main.swift -o "$APP/App"
+          cp Info.plist "$APP/Info.plist"
+          cp -R site "$APP/site"
+          cp manifest.json "$APP/manifest.json"
+          zip -qry ../offline-app.ipa Payload
+          ls -lh ../offline-app.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-app-ipa
+          path: offline-app.ipa
+          retention-days: 1
+          if-no-files-found: error
