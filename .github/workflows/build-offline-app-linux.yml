@@ -202,28 +202,29 @@ jobs:
             const tf = UI.tf; if (!tf) return;
             const d = view.dpr, W = cv.width, H = cv.height, bx = Math.round(tf.ox * d), by = Math.round(tf.oy * d);
             g2.save(); g2.setTransform(1, 0, 0, 1, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
-            if (bx >= 2) {
-              const w = Math.min(bx, Math.floor((W - 2 * bx) / 2));
-              if (w >= 2) {
-                g2.save(); g2.translate(bx, 0); g2.scale(-1, 1); g2.drawImage(cv, bx, 0, w, H, 0, 0, w, H); g2.restore();
-                g2.save(); g2.translate(W, 0); g2.scale(-1, 1); g2.drawImage(cv, W - bx - w, 0, w, H, 0, 0, w, H); g2.restore();
+            // isX: bars left and right; else bars top and bottom. atStart: the first bar of that pair.
+            const bar = (isX, atStart, b) => {
+              const len = isX ? W : H, other = isX ? H : W, content = len - 2 * b, w = Math.max(2, Math.min(b, Math.floor(content / 2)));
+              if (b < 2 || content < 8) return;
+              const edge = atStart ? b : len - b, src = atStart ? b : len - b - w; // the strip of picture next to this bar
+              g2.save(); g2.beginPath();
+              if (isX) g2.rect(atStart ? 0 : len - b, 0, b, other); else g2.rect(0, atStart ? 0 : len - b, other, b);
+              g2.clip();
+              for (let k = 0; k * w < b; k++) { // mirrored copy, then a plain copy, then mirrored again, moving outwards
+                g2.save();
+                let t;
+                if (k % 2 === 0) { t = atStart ? 2 * edge - k * w : 2 * edge + k * w; if (isX) { g2.translate(t, 0); g2.scale(-1, 1); } else { g2.translate(0, t); g2.scale(1, -1); } }
+                else { t = atStart ? -(k + 1) * w : (k + 1) * w; if (isX) g2.translate(t, 0); else g2.translate(0, t); }
+                if (isX) g2.drawImage(cv, src, 0, w, other, src, 0, w, other); else g2.drawImage(cv, 0, src, other, w, 0, src, other, w);
+                g2.restore();
               }
-              let g = g2.createLinearGradient(0, 0, bx, 0); g.addColorStop(0, 'rgba(0,0,0,0.88)'); g.addColorStop(1, 'rgba(0,0,0,0.3)');
-              g2.fillStyle = g; g2.fillRect(0, 0, bx, H);
-              g = g2.createLinearGradient(W - bx, 0, W, 0); g.addColorStop(0, 'rgba(0,0,0,0.3)'); g.addColorStop(1, 'rgba(0,0,0,0.88)');
-              g2.fillStyle = g; g2.fillRect(W - bx, 0, bx, H);
-            }
-            if (by >= 2) {
-              const h = Math.min(by, Math.floor((H - 2 * by) / 2));
-              if (h >= 2) {
-                g2.save(); g2.translate(0, by); g2.scale(1, -1); g2.drawImage(cv, 0, by, W, h, 0, 0, W, h); g2.restore();
-                g2.save(); g2.translate(0, H); g2.scale(1, -1); g2.drawImage(cv, 0, H - by - h, W, h, 0, 0, W, h); g2.restore();
-              }
-              let g = g2.createLinearGradient(0, 0, 0, by); g.addColorStop(0, 'rgba(0,0,0,0.88)'); g.addColorStop(1, 'rgba(0,0,0,0.3)');
-              g2.fillStyle = g; g2.fillRect(0, 0, W, by);
-              g = g2.createLinearGradient(0, H - by, 0, H); g.addColorStop(0, 'rgba(0,0,0,0.3)'); g.addColorStop(1, 'rgba(0,0,0,0.88)');
-              g2.fillStyle = g; g2.fillRect(0, H - by, W, by);
-            }
+              // darker towards the screen's edge
+              const a = atStart ? 0 : len - b, z = atStart ? b : len, g = isX ? g2.createLinearGradient(a, 0, z, 0) : g2.createLinearGradient(0, a, 0, z);
+              g.addColorStop(0, atStart ? 'rgba(0,0,0,0.88)' : 'rgba(0,0,0,0.3)'); g.addColorStop(1, atStart ? 'rgba(0,0,0,0.3)' : 'rgba(0,0,0,0.88)');
+              g2.fillStyle = g; if (isX) g2.fillRect(a, 0, b, other); else g2.fillRect(0, a, other, b);
+              g2.restore();
+            };
+            bar(true, true, bx); bar(true, false, bx); bar(false, true, by); bar(false, false, by);
             g2.restore();
           }
           (function () {
@@ -381,7 +382,7 @@ jobs:
           - (BOOL)prefersStatusBarHidden { return YES; }
           - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
           - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures { return UIRectEdgeAll; }
-          - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+          - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAllButUpsideDown; }
           - (BOOL)shouldAutorotate { return YES; }
 
           - (void)showMessage:(NSString *)text {
@@ -468,7 +469,7 @@ jobs:
               }
 
               self.web = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:config];
-              self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              self.web.autoresizingMask = UIViewAutoresizingNone;
               self.web.navigationDelegate = self;
               self.web.UIDelegate = self;
               self.web.allowsLinkPreview = NO;
@@ -508,8 +509,34 @@ jobs:
               if (self.web) [self killExtraGestures:self.web];
           }
 
+          // Landscape: the game fills the whole screen. Portrait: the game sits between the Dynamic Island / notch and the
+          // home bar, so nothing important is hidden behind them (the bars are black).
+          - (void)layoutWeb {
+              if (!self.web) return;
+              CGRect b = self.view.bounds;
+              if (b.size.height > b.size.width) {
+                  UIEdgeInsets ins = self.view.safeAreaInsets;
+                  b = CGRectMake(0, ins.top, b.size.width, MAX(100, b.size.height - ins.top - ins.bottom));
+              }
+              if (!CGRectEqualToRect(self.web.frame, b)) self.web.frame = b;
+          }
+
+          - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+              [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+              [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                  [self layoutWeb];
+                  [self.view setNeedsLayout];
+              }];
+          }
+
+          - (void)viewSafeAreaInsetsDidChange {
+              [super viewSafeAreaInsetsDidChange];
+              [self layoutWeb];
+          }
+
           - (void)viewDidLayoutSubviews {
               [super viewDidLayoutSubviews];
+              [self layoutWeb];
               if (self.web) [self killExtraGestures:self.web];
           }
 
@@ -1187,6 +1214,7 @@ jobs:
             </dict>
             <key>UISupportedInterfaceOrientations</key>
             <array>
+              <string>UIInterfaceOrientationPortrait</string>
               <string>UIInterfaceOrientationLandscapeLeft</string>
               <string>UIInterfaceOrientationLandscapeRight</string>
             </array>
