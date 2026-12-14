@@ -80,7 +80,38 @@ jobs:
             try {
               await page.goto(origin + startPath, { waitUntil: 'networkidle', timeout: 120000 });
             } catch (e) { console.log('Page load problem: ' + e.message); }
-            await page.waitForTimeout(30000);
+            const snaps = [];
+            async function snap(label) {
+              try {
+                const rows = await page.evaluate(() => {
+                  const out = [];
+                  const own = el => { let t = ''; for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3) t += n.nodeValue; return t.replace(/\s+/g, ' ').trim(); };
+                  for (const el of document.querySelectorAll('body *')) {
+                    const cs = getComputedStyle(el);
+                    const r = el.getBoundingClientRect();
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || r.width < 2 || r.height < 2) continue;
+                    const t = own(el);
+                    const tag = el.tagName.toLowerCase();
+                    const interesting = t || ['button', 'a', 'img', 'svg', 'input', 'canvas', 'iframe'].includes(tag) || cs.position === 'fixed';
+                    if (!interesting) continue;
+                    const cls = typeof el.className === 'string' ? el.className : '';
+                    out.push(tag + (el.id ? '#' + el.id : '') + (cls ? '.' + cls.trim().split(/\s+/).join('.') : '') +
+                      ' [' + cs.position + ' ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) + ']' +
+                      (t ? ' "' + t.slice(0, 70) + '"' : ''));
+                    if (out.length >= 120) break;
+                  }
+                  return out;
+                });
+                snaps.push('### ' + label + '\n\n' + rows.map(r => '- ' + r).join('\n') + '\n');
+              } catch (e) { snaps.push('### ' + label + '\n\n(could not read page: ' + e.message + ')\n'); }
+            }
+            await page.waitForTimeout(3000);
+            await snap('Screen after 3 seconds');
+            await page.waitForTimeout(9000);
+            await snap('Screen after 12 seconds');
+            await page.waitForTimeout(18000);
+            await snap('Screen after 30 seconds');
+            fs.writeFileSync('screen-report.txt', snaps.join('\n'));
             await browser.close();
 
             const list = Object.keys(files);
@@ -138,6 +169,7 @@ jobs:
           npx playwright install --with-deps chromium
           node crawl.js
           cat report.md >> "$GITHUB_STEP_SUMMARY"
+          { echo; echo "## Screen report"; echo; cat screen-report.txt; } >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Write the iPhone app
         run: |
@@ -334,8 +366,9 @@ jobs:
               // Stops text highlighting, the long-press menu and pinch zoom.
               NSString *js =
                   @"(function(){"
-                   "var css='html,body,*{-webkit-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important;-webkit-tap-highlight-color:transparent!important}html,body{overscroll-behavior:none;touch-action:manipulation}input,textarea{-webkit-user-select:text!important;user-select:text!important}';"
-                   "function add(){var s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);}"
+                   "var css='html,body,*{-webkit-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important;-webkit-tap-highlight-color:transparent!important}html,body,canvas{overscroll-behavior:none;touch-action:none!important}input,textarea{-webkit-user-select:text!important;user-select:text!important}';"
+                   "function vp(){var m=document.querySelector('meta[name=viewport]');if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m);}m.content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover';}"
+                   "function add(){vp();var s=document.createElement('style');s.textContent=css;(document.head||document.documentElement).appendChild(s);}"
                    "if(document.documentElement){add();}else{document.addEventListener('DOMContentLoaded',add);}"
                    "document.addEventListener('contextmenu',function(e){e.preventDefault();},true);"
                    "document.addEventListener('selectstart',function(e){var t=e.target;if(t&&t.tagName&&/INPUT|TEXTAREA/.test(t.tagName)){return;}e.preventDefault();},true);"
@@ -345,6 +378,15 @@ jobs:
                                                             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                          forMainFrameOnly:NO];
               [config.userContentController addUserScript:script];
+
+              // Hides the title text, the full screen button and donation pop-ups (see cleanup.js).
+              NSString *cleanup = [NSString stringWithContentsOfFile:[[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"cleanup.js"]
+                                                            encoding:NSUTF8StringEncoding error:nil];
+              if (cleanup.length) {
+                  [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:cleanup
+                                                                                     injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                                  forMainFrameOnly:NO]];
+              }
 
               self.web = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:config];
               self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -357,11 +399,35 @@ jobs:
               self.web.scrollView.bounces = NO;
               self.web.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
               self.web.scrollView.pinchGestureRecognizer.enabled = NO;
+              self.web.scrollView.minimumZoomScale = 1.0;
+              self.web.scrollView.maximumZoomScale = 1.0;
               [self.view addSubview:self.web];
 
               NSString *urlString = [NSString stringWithFormat:@"http://127.0.0.1:%u%@", (unsigned)kPort, self.startPath];
               NSURL *url = [NSURL URLWithString:urlString];
               if (url) [self.web loadRequest:[NSURLRequest requestWithURL:url]];
+          }
+
+          // Turns off the double-tap zoom, long-press and magnifier gestures that WebKit adds to the page view.
+          - (void)killExtraGestures:(UIView *)view {
+              for (UIGestureRecognizer *g in view.gestureRecognizers) {
+                  NSString *name = NSStringFromClass([g class]);
+                  BOOL longPress = [g isKindOfClass:[UILongPressGestureRecognizer class]];
+                  BOOL multiTap = [g isKindOfClass:[UITapGestureRecognizer class]] && ((UITapGestureRecognizer *)g).numberOfTapsRequired >= 2;
+                  BOOL named = [name containsString:@"Loupe"] || [name containsString:@"DoubleTap"] ||
+                               [name containsString:@"TextTap"] || [name containsString:@"Highlight"];
+                  if (longPress || multiTap || named) g.enabled = NO;
+              }
+              for (UIView *sub in view.subviews) [self killExtraGestures:sub];
+          }
+
+          - (void)viewDidLayoutSubviews {
+              [super viewDidLayoutSubviews];
+              if (self.web) [self killExtraGestures:self.web];
+          }
+
+          - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+              [self killExtraGestures:webView];
           }
 
           - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
@@ -375,6 +441,7 @@ jobs:
           - (void)webView:(WKWebView *)webView runJavaScriptAlertPanelWithMessage:(NSString *)message
                                                                  initiatedByFrame:(WKFrameInfo *)frame
                                                                 completionHandler:(void (^)(void))completionHandler {
+              if ([message rangeOfString:@"donat" options:NSCaseInsensitiveSearch].location != NSNotFound) { completionHandler(); return; }
               UIAlertController *a = [UIAlertController alertControllerWithTitle:nil message:message preferredStyle:UIAlertControllerStyleAlert];
               [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { completionHandler(); }]];
               [self presentViewController:a animated:YES completion:nil];
@@ -383,6 +450,7 @@ jobs:
           - (void)webView:(WKWebView *)webView runJavaScriptConfirmPanelWithMessage:(NSString *)message
                                                                    initiatedByFrame:(WKFrameInfo *)frame
                                                                   completionHandler:(void (^)(BOOL))completionHandler {
+              if ([message rangeOfString:@"donat" options:NSCaseInsensitiveSearch].location != NSNotFound) { completionHandler(NO); return; }
               UIAlertController *a = [UIAlertController alertControllerWithTitle:nil message:message preferredStyle:UIAlertControllerStyleAlert];
               [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) { completionHandler(NO); }]];
               [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { completionHandler(YES); }]];
@@ -1037,6 +1105,99 @@ jobs:
             </array>
           </dict></plist>
           __END_INFO_PLIST__
+          cat > cleanup.js <<'__END_CLEANUP_JS__'
+          (function () {
+            if (window.__offCleanup) return;
+            window.__offCleanup = true;
+
+            var DONATE = /donat|ko-?fi|patreon|buy ?me ?a ?(coffee|beer)|buymeacoffee|paypal\.me|tip jar|support (the )?(dev|developer|project|creator|me|us)\b/i;
+            var FULLSCREEN = /full[\s_-]?screen/i;
+            var SPLASH = /guitar\s*hero.*browser\s*edition|browser\s*edition/i;
+
+            function ownText(el) {
+              var t = '';
+              for (var n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3) t += n.nodeValue;
+              return t.replace(/\s+/g, ' ').trim();
+            }
+            function attrs(el) {
+              return [el.id, typeof el.className === 'string' ? el.className : '', el.getAttribute('title'),
+                el.getAttribute('aria-label'), el.getAttribute('alt'), el.getAttribute('name')].join(' ');
+            }
+            function safe(el) {
+              if (!el || el === document.body || el === document.documentElement) return false;
+              if (el.tagName === 'CANVAS' || el.querySelector('canvas, video')) return false;
+              return true;
+            }
+            function hide(el) {
+              if (!safe(el) || el.getAttribute('data-offc')) return;
+              el.setAttribute('data-offc', '1');
+              el.style.setProperty('display', 'none', 'important');
+            }
+            function clickable(el) {
+              // an icon inside a button/link: hide the button/link instead
+              var p = el.closest && el.closest('button, a, [role=button]');
+              return p && safe(p) ? p : el;
+            }
+            function overlayOf(el) {
+              // outermost fixed-position box (a popup or its backdrop) that does not hold the game itself
+              var best = null;
+              for (var p = el; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+                if (!safe(p)) break;
+                var pos = getComputedStyle(p).position;
+                var cls = (typeof p.className === 'string' ? p.className : '') + ' ' + (p.id || '') + ' ' + (p.getAttribute('role') || '');
+                if (pos === 'fixed' || /modal|popup|dialog|overlay|toast|banner/i.test(cls)) best = p;
+              }
+              return best || el;
+            }
+
+            var seenSplash = 0;
+            function scan() {
+              var root = document.body;
+              if (!root) return;
+              var list = root.querySelectorAll('*');
+              for (var i = 0; i < list.length; i++) {
+                var el = list[i];
+                var tag = el.tagName;
+                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'CANVAS' || tag === 'HTML') continue;
+                if (el.getAttribute('data-offc')) continue;
+                var text = ownText(el);
+                var a = attrs(el);
+
+                // donation popups and links
+                if ((text && DONATE.test(text)) || DONATE.test(a) ||
+                    (tag === 'A' && DONATE.test(el.getAttribute('href') || ''))) {
+                  hide(overlayOf(clickable(el)));
+                  continue;
+                }
+                // full screen buttons (short labels or icon buttons only)
+                if ((text && text.length <= 24 && FULLSCREEN.test(text)) || (FULLSCREEN.test(a) && el.children.length <= 3)) {
+                  hide(clickable(el));
+                  continue;
+                }
+                // the "Guitar Hero Browser Edition" title text
+                if (text && text.length <= 80 && SPLASH.test(text)) {
+                  hide(el);
+                  seenSplash++;
+                  continue;
+                }
+              }
+            }
+
+            var queued = false;
+            function queue() {
+              if (queued) return;
+              queued = true;
+              setTimeout(function () { queued = false; try { scan(); } catch (e) {} }, 150);
+            }
+            function start() {
+              queue();
+              new MutationObserver(queue).observe(document.documentElement, { childList: true, subtree: true });
+              setInterval(queue, 2000);
+            }
+            if (document.documentElement) start();
+            else document.addEventListener('DOMContentLoaded', start);
+          })();
+          __END_CLEANUP_JS__
           python3 - <<'__END_PY__'
           import os
           from xml.sax.saxutils import escape
@@ -1076,11 +1237,20 @@ jobs:
           cp -R "app/$APPDIR" Payload/OfflineApp.app
           cp Info.plist Payload/OfflineApp.app/Info.plist
           cp -R site Payload/OfflineApp.app/site
-          cp headers.tsv site-info.json Payload/OfflineApp.app/
+          cp headers.tsv site-info.json cleanup.js Payload/OfflineApp.app/
           file Payload/OfflineApp.app/OfflineApp
           zip -qry ../offline-app.ipa Payload
           ls -lh ../offline-app.ipa
           echo "IPA size: $(du -h ../offline-app.ipa | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the screen report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-report
+          path: work/screen-report.txt
+          retention-days: 3
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:
