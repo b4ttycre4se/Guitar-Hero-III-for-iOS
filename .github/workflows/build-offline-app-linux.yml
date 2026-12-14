@@ -21,7 +21,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     env:
       SITE_URL: ${{ inputs.site_url }}
       APP_NAME: ${{ inputs.app_name }}
@@ -170,6 +170,91 @@ jobs:
           node crawl.js
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           { echo; echo "## Screen report"; echo; cat screen-report.txt; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Download every game file into the app
+        run: |
+          set -euo pipefail
+          cd work
+          cat > fetch_all.py <<'__END_FETCH_ALL__'
+          import json, os, sys, time, threading, urllib.request, urllib.parse
+          from concurrent.futures import ThreadPoolExecutor
+
+          info = json.load(open('site-info.json'))
+          origin = info['origin']
+          files = json.load(open('site/files.json'))
+          KEEP = ['content-type', 'cross-origin-opener-policy', 'cross-origin-embedder-policy', 'cross-origin-resource-policy']
+          total = sum(f.get('s', 0) for f in files)
+          lock = threading.Lock()
+          state = {'done': 0, 'bytes': 0, 'missing': []}
+          meta = {}
+
+          def url_for(p):
+              return origin + '/' + '/'.join(urllib.parse.quote(s) for s in p.split('/'))
+
+          def fetch(f):
+              p = f['p']; want = f.get('s')
+              out = os.path.join('site', p)
+              if os.path.isfile(out) and (want is None or os.path.getsize(out) == want):
+                  with lock:
+                      state['done'] += 1; state['bytes'] += os.path.getsize(out)
+                  return
+              os.makedirs(os.path.dirname(out), exist_ok=True)
+              tmp = out + '.part'
+              last = ''
+              for attempt in range(5):
+                  try:
+                      req = urllib.request.Request(url_for(p), headers={'User-Agent': 'Mozilla/5.0'})
+                      with urllib.request.urlopen(req, timeout=120) as r, open(tmp, 'wb') as w:
+                          while True:
+                              b = r.read(1 << 20)
+                              if not b: break
+                              w.write(b)
+                          h = {k: (r.headers.get(k) or '') for k in KEEP}
+                      n = os.path.getsize(tmp)
+                      if want is not None and n != want:
+                          raise IOError('size %d, expected %d' % (n, want))
+                      os.replace(tmp, out)
+                      with lock:
+                          meta[p] = h; state['done'] += 1; state['bytes'] += n
+                          if state['done'] % 25 == 0:
+                              print('%d/%d files, %.2f/%.2f GB' % (state['done'], len(files), state['bytes'] / 1e9, total / 1e9), flush=True)
+                      return
+                  except Exception as e:
+                      last = str(e)
+                      if getattr(e, 'code', None) == 404: break
+                      time.sleep(2 * (attempt + 1))
+              try: os.remove(tmp)
+              except OSError: pass
+              with lock:
+                  state['missing'].append('%s (%s)' % (p, last))
+
+          t0 = time.time()
+          with ThreadPoolExecutor(max_workers=6) as ex:
+              list(ex.map(fetch, files))
+
+          # let the phone server send the right content type for every file
+          have = set()
+          if os.path.isfile('headers.tsv'):
+              for line in open('headers.tsv', encoding='utf-8'):
+                  have.add(line.split('\t')[0])
+          with open('headers.tsv', 'a', encoding='utf-8') as w:
+              for p, h in meta.items():
+                  if '/' + p in have or any(c in p for c in '\t\r\n'): continue
+                  clean = lambda v: (v or '').replace('\t', ' ').replace('\r', ' ').replace('\n', ' ')
+                  w.write('\t'.join(['/' + p] + [clean(h[k]) for k in KEEP]) + '\n')
+
+          ok = not state['missing']
+          if ok: open('bundle-complete', 'w').write('1')
+          msg = '## Game files bundled into the app\n\nSaved **%d of %d** files, %.2f GB, in %d s.\n' % (state['done'], len(files), state['bytes'] / 1e9, time.time() - t0)
+          if not ok:
+              msg += '\n**%d files could not be downloaded** (the in-app Save for offline button stays as a backup):\n\n' % len(state['missing'])
+              msg += '\n'.join('- ' + m for m in state['missing'][:30]) + '\n'
+          print(msg)
+          open('fetch-summary.md', 'w').write(msg)
+          __END_FETCH_ALL__
+          python3 fetch_all.py
+          cat fetch-summary.md >> "$GITHUB_STEP_SUMMARY"
+          df -h . | tail -1
 
       - name: Customise the game page (credit removed, side fill, portrait wash)
         run: |
@@ -1556,8 +1641,10 @@ jobs:
           mkdir Payload
           cp -R "app/$APPDIR" Payload/OfflineApp.app
           cp Info.plist Payload/OfflineApp.app/Info.plist
-          cp -R site Payload/OfflineApp.app/site
+          mv site Payload/OfflineApp.app/site
           cp headers.tsv site-info.json cleanup.js Payload/OfflineApp.app/
+          # every file is inside the app, so the Save for offline button is not needed
+          if [ -f bundle-complete ]; then sed -i '1i window.__offSave = true;' Payload/OfflineApp.app/cleanup.js; fi
           cat > icon180.b64 <<'__END_ICON_B64__'
           iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAMAAAAKE/YAAAABHGlDQ1BJQ0MgUHJvZmlsZQAAeJxjYGDiyUnOLWYSYGDIzSspCnJ3
           UoiIjFJgv8PAyCDJwMygyWCZmFxc4BgQ4MOAE3y7BlQNBJd1QWbhVocVcKWkFicD6T9AHJdcUFTCwMAYA2Rzl5cUgNgZQLZIUjaY
@@ -1831,7 +1918,7 @@ jobs:
           base64 -d icon180.b64 > Payload/OfflineApp.app/AppIcon60x60@3x.png
           python3 -c "from PIL import Image; Image.open('Payload/OfflineApp.app/AppIcon60x60@3x.png').convert('RGB').resize((120, 120), Image.LANCZOS).save('Payload/OfflineApp.app/AppIcon60x60@2x.png')" || cp Payload/OfflineApp.app/AppIcon60x60@3x.png Payload/OfflineApp.app/AppIcon60x60@2x.png
           file Payload/OfflineApp.app/OfflineApp
-          zip -qry ../offline-app.ipa Payload
+          zip -qry0 ../offline-app.ipa Payload
           ls -lh ../offline-app.ipa
           echo "IPA size: $(du -h ../offline-app.ipa | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
 
@@ -1848,5 +1935,6 @@ jobs:
         with:
           name: offline-app-ipa
           path: offline-app.ipa
+          compression-level: 0
           retention-days: 3
           if-no-files-found: error
