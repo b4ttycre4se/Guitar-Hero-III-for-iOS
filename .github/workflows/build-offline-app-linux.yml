@@ -210,7 +210,10 @@ jobs:
               g2.save(); g2.beginPath();
               if (isX) g2.rect(atStart ? 0 : len - b, 0, b, other); else g2.rect(0, atStart ? 0 : len - b, other, b);
               g2.clip();
-              for (let k = 0; k * w < b; k++) { // mirrored copy, then a plain copy, then mirrored again, moving outwards
+              if (!isX) { // top and bottom (portrait): stretch the picture's edge row outwards, so nothing appears upside down
+                const sy = atStart ? b : len - b - 2;
+                g2.drawImage(cv, 0, sy, other, 2, 0, atStart ? 0 : len - b, other, b);
+              } else for (let k = 0; k * w < b; k++) { // left and right: mirrored copy, then a plain copy, then mirrored again, moving outwards
                 g2.save();
                 let t;
                 if (k % 2 === 0) { t = atStart ? 2 * edge - k * w : 2 * edge + k * w; if (isX) { g2.translate(t, 0); g2.scale(-1, 1); } else { g2.translate(0, t); g2.scale(1, -1); } }
@@ -220,7 +223,7 @@ jobs:
               }
               // darker towards the screen's edge
               const a = atStart ? 0 : len - b, z = atStart ? b : len, g = isX ? g2.createLinearGradient(a, 0, z, 0) : g2.createLinearGradient(0, a, 0, z);
-              g.addColorStop(0, atStart ? 'rgba(0,0,0,0.88)' : 'rgba(0,0,0,0.3)'); g.addColorStop(1, atStart ? 'rgba(0,0,0,0.3)' : 'rgba(0,0,0,0.88)');
+              const lo = isX ? 0.3 : 0.55; g.addColorStop(0, atStart ? 'rgba(0,0,0,0.9)' : 'rgba(0,0,0,' + lo + ')'); g.addColorStop(1, atStart ? 'rgba(0,0,0,' + lo + ')' : 'rgba(0,0,0,0.9)');
               g2.fillStyle = g; if (isX) g2.fillRect(a, 0, b, other); else g2.fillRect(0, a, other, b);
               g2.restore();
             };
@@ -509,15 +512,10 @@ jobs:
               if (self.web) [self killExtraGestures:self.web];
           }
 
-          // Landscape: the game fills the whole screen. Portrait: the game sits between the Dynamic Island / notch and the
-          // home bar, so nothing important is hidden behind them (the bars are black).
+          // The game fills the whole screen, in landscape and in portrait (no black bars).
           - (void)layoutWeb {
               if (!self.web) return;
-              CGRect b = self.view.bounds;
-              if (b.size.height > b.size.width) {
-                  UIEdgeInsets ins = self.view.safeAreaInsets;
-                  b = CGRectMake(0, ins.top, b.size.width, MAX(100, b.size.height - ins.top - ins.bottom));
-              }
+              CGRect b = self.view.bounds; // the whole screen, in both directions
               if (!CGRectEqualToRect(self.web.frame, b)) self.web.frame = b;
           }
 
