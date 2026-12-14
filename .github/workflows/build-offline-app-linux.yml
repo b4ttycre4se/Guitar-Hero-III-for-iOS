@@ -171,6 +171,80 @@ jobs:
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           { echo; echo "## Screen report"; echo; cat screen-report.txt; } >> "$GITHUB_STEP_SUMMARY" || true
 
+      - name: Customise the game page (credit removed, widescreen side fill)
+        run: |
+          set -euo pipefail
+          cd work
+          test -f site/index.html
+          cat > patch_game.py <<'__END_PATCH_GAME__'
+          import re, sys, os
+          path = sys.argv[1]
+          s = open(path, encoding='utf-8').read()
+          n = 0
+
+          def rep(old, new, label):
+              global s, n
+              if s.count(old) == 1:
+                  s = s.replace(old, new); n += 1; print('patched:', label)
+              else:
+                  print('WARNING: could not patch', label, '(found %d)' % s.count(old))
+
+          # 1. remove the "ported by" credit drawn on the main menu (and its clickable link)
+          rep("{ // the porter's credit, bottom right; it opens the channel",
+              "if (false) { // (credit removed)", 'ported-by credit')
+
+          # 2. note when a menu frame was drawn letterboxed
+          rep("UI.tf = { sc, ox, oy };", "UI.tf = { sc, ox, oy }; window.__uf = true;", 'letterbox flag')
+
+          # 3. fill the empty side bars on menu screens with a dimmed mirror of the picture's edge
+          FILL = r"""
+          function sideFill() {
+            const tf = UI.tf; if (!tf) return;
+            const d = view.dpr, W = cv.width, H = cv.height, bx = Math.round(tf.ox * d), by = Math.round(tf.oy * d);
+            g2.save(); g2.setTransform(1, 0, 0, 1, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+            if (bx >= 2) {
+              const w = Math.min(bx, Math.floor((W - 2 * bx) / 2));
+              if (w >= 2) {
+                g2.save(); g2.translate(bx, 0); g2.scale(-1, 1); g2.drawImage(cv, bx, 0, w, H, 0, 0, w, H); g2.restore();
+                g2.save(); g2.translate(W, 0); g2.scale(-1, 1); g2.drawImage(cv, W - bx - w, 0, w, H, 0, 0, w, H); g2.restore();
+              }
+              let g = g2.createLinearGradient(0, 0, bx, 0); g.addColorStop(0, 'rgba(0,0,0,0.88)'); g.addColorStop(1, 'rgba(0,0,0,0.3)');
+              g2.fillStyle = g; g2.fillRect(0, 0, bx, H);
+              g = g2.createLinearGradient(W - bx, 0, W, 0); g.addColorStop(0, 'rgba(0,0,0,0.3)'); g.addColorStop(1, 'rgba(0,0,0,0.88)');
+              g2.fillStyle = g; g2.fillRect(W - bx, 0, bx, H);
+            }
+            if (by >= 2) {
+              const h = Math.min(by, Math.floor((H - 2 * by) / 2));
+              if (h >= 2) {
+                g2.save(); g2.translate(0, by); g2.scale(1, -1); g2.drawImage(cv, 0, by, W, h, 0, 0, W, h); g2.restore();
+                g2.save(); g2.translate(0, H); g2.scale(1, -1); g2.drawImage(cv, 0, H - by - h, W, h, 0, 0, W, h); g2.restore();
+              }
+              let g = g2.createLinearGradient(0, 0, 0, by); g.addColorStop(0, 'rgba(0,0,0,0.88)'); g.addColorStop(1, 'rgba(0,0,0,0.3)');
+              g2.fillStyle = g; g2.fillRect(0, 0, W, by);
+              g = g2.createLinearGradient(0, H - by, 0, H); g.addColorStop(0, 'rgba(0,0,0,0.3)'); g.addColorStop(1, 'rgba(0,0,0,0.88)');
+              g2.fillStyle = g; g2.fillRect(0, H - by, W, by);
+            }
+            g2.restore();
+          }
+          (function () {
+            const orig = frame;
+            frame = function (perf) {
+              window.__uf = false;
+              const r = orig.apply(this, arguments);
+              try { if (window.__uf && (mode === 'menu' || mode === 'loading')) sideFill(); } catch (e) {}
+              return r;
+            };
+          })();
+          """
+          rep("resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);",
+              FILL + "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);", 'side fill')
+
+          open(path, 'w', encoding='utf-8').write(s)
+          print('patches applied:', n, 'of 3')
+          __END_PATCH_GAME__
+          python3 patch_game.py site/index.html | tee patch.log
+          { echo; echo "## Game page patches"; echo; sed 's/^/- /' patch.log; } >> "$GITHUB_STEP_SUMMARY" || true
+
       - name: Write the iPhone app
         run: |
           set -euo pipefail
@@ -1164,19 +1238,19 @@ jobs:
             }
 
             var seenSplash = 0;
-            // Changes "Browser Edition" into "3" so the title reads "Guitar Hero 3".
+            // Changes "Browser Edition" into "III" so the title reads "Guitar Hero III".
             function retitle(el) {
               el.setAttribute('data-offc', '1');
               for (var n = el.firstChild; n; n = n.nextSibling) {
                 if (n.nodeType === 3 && /browser\s*edition/i.test(n.nodeValue)) {
-                  n.nodeValue = n.nodeValue.replace(/\s*browser\s*edition/i, /guitar\s*hero/i.test(n.nodeValue) ? ' 3' : '3');
+                  n.nodeValue = n.nodeValue.replace(/\s*browser\s*edition/i, /guitar\s*hero/i.test(n.nodeValue) ? ' III' : 'III');
                 }
               }
-              if (/^\s*3\s*$/.test(ownText(el))) {
+              if (/^\s*III\s*$/.test(ownText(el))) {
                 el.style.setProperty('display', 'inline', 'important');
                 el.style.setProperty('font-size', '1em', 'important');
               }
-              if (/browser\s*edition/i.test(document.title)) document.title = document.title.replace(/\s*browser\s*edition/i, ' 3');
+              if (/browser\s*edition/i.test(document.title)) document.title = document.title.replace(/\s*browser\s*edition/i, ' III');
             }
             function scan() {
               var root = document.body;
