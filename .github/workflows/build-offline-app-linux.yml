@@ -198,32 +198,49 @@ jobs:
 
           # 3. fill the empty side bars on menu screens with a dimmed mirror of the picture's edge
           FILL = r"""
+          const SF = { a: document.createElement('canvas'), b: document.createElement('canvas'), top: document.createElement('canvas'), bot: document.createElement('canvas'), at: 0, key: '' };
+          SF.top.width = SF.bot.width = 32; SF.top.height = SF.bot.height = 6;
+          function sfShrink(sx, sy, sw, sh, dst) { // averages a strip of the picture down to a tiny image by halving, so thin lines blend in instead of streaking
+            let w = sw, h = sh, from = cv, fx = sx, fy = sy, k = 0;
+            while (w > 64 || h > 12) {
+              const nw = Math.max(32, Math.ceil(w / 2)), nh = Math.max(6, Math.ceil(h / 2)), to = k++ % 2 ? SF.b : SF.a;
+              if (to.width < nw) to.width = nw; if (to.height < nh) to.height = nh;
+              const c = to.getContext('2d'); c.imageSmoothingEnabled = true; c.clearRect(0, 0, nw, nh); c.drawImage(from, fx, fy, w, h, 0, 0, nw, nh);
+              from = to; fx = 0; fy = 0; w = nw; h = nh;
+            }
+            const c = dst.getContext('2d'); c.imageSmoothingEnabled = true; c.clearRect(0, 0, 32, 6); c.drawImage(from, fx, fy, w, h, 0, 0, 32, 6);
+          }
           function sideFill() {
             const tf = UI.tf; if (!tf) return;
             const d = view.dpr, W = cv.width, H = cv.height, bx = Math.round(tf.ox * d), by = Math.round(tf.oy * d);
-            g2.save(); g2.setTransform(1, 0, 0, 1, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
-            // isX: bars left and right; else bars top and bottom. atStart: the first bar of that pair.
+            g2.save(); g2.setTransform(1, 0, 0, 1, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over'; g2.imageSmoothingEnabled = true;
+            try { g2.imageSmoothingQuality = 'high'; } catch (e) {}
+            if (by >= 2 && H - 2 * by >= 8) { // portrait: a soft colour wash taken from the picture's top and bottom edges (refreshed about 8 times a second)
+              const now = performance.now(), key = W + 'x' + H + 'x' + by + '|' + UI.screen;
+              if (key !== SF.key || now - SF.at > 120) {
+                SF.key = key; SF.at = now; const sh = Math.max(4, Math.round((H - 2 * by) * 0.1));
+                sfShrink(0, by, W, sh, SF.top); sfShrink(0, H - by - sh, W, sh, SF.bot);
+              }
+            }
             const bar = (isX, atStart, b) => {
               const len = isX ? W : H, other = isX ? H : W, content = len - 2 * b, w = Math.max(2, Math.min(b, Math.floor(content / 2)));
               if (b < 2 || content < 8) return;
-              const edge = atStart ? b : len - b, src = atStart ? b : len - b - w; // the strip of picture next to this bar
+              const edge = atStart ? b : len - b, src = atStart ? b : len - b - w;
               g2.save(); g2.beginPath();
               if (isX) g2.rect(atStart ? 0 : len - b, 0, b, other); else g2.rect(0, atStart ? 0 : len - b, other, b);
               g2.clip();
-              if (!isX) { // top and bottom (portrait): stretch the picture's edge row outwards, so nothing appears upside down
-                const sy = atStart ? b : len - b - 2;
-                g2.drawImage(cv, 0, sy, other, 2, 0, atStart ? 0 : len - b, other, b);
+              if (!isX) { // top and bottom: the blurred wash, flipped so its edge row sits next to the picture
+                g2.save(); g2.translate(0, atStart ? b : len); g2.scale(1, -1); g2.drawImage(atStart ? SF.top : SF.bot, 0, 0, 32, 6, 0, 0, W, b); g2.restore();
               } else for (let k = 0; k * w < b; k++) { // left and right: mirrored copy, then a plain copy, then mirrored again, moving outwards
                 g2.save();
                 let t;
-                if (k % 2 === 0) { t = atStart ? 2 * edge - k * w : 2 * edge + k * w; if (isX) { g2.translate(t, 0); g2.scale(-1, 1); } else { g2.translate(0, t); g2.scale(1, -1); } }
-                else { t = atStart ? -(k + 1) * w : (k + 1) * w; if (isX) g2.translate(t, 0); else g2.translate(0, t); }
-                if (isX) g2.drawImage(cv, src, 0, w, other, src, 0, w, other); else g2.drawImage(cv, 0, src, other, w, 0, src, other, w);
+                if (k % 2 === 0) { t = atStart ? 2 * edge - k * w : 2 * edge + k * w; g2.translate(t, 0); g2.scale(-1, 1); }
+                else { t = atStart ? -(k + 1) * w : (k + 1) * w; g2.translate(t, 0); }
+                g2.drawImage(cv, src, 0, w, other, src, 0, w, other);
                 g2.restore();
               }
-              // darker towards the screen's edge
               const a = atStart ? 0 : len - b, z = atStart ? b : len, g = isX ? g2.createLinearGradient(a, 0, z, 0) : g2.createLinearGradient(0, a, 0, z);
-              const lo = isX ? 0.3 : 0.55; g.addColorStop(0, atStart ? 'rgba(0,0,0,0.9)' : 'rgba(0,0,0,' + lo + ')'); g.addColorStop(1, atStart ? 'rgba(0,0,0,' + lo + ')' : 'rgba(0,0,0,0.9)');
+              const lo = isX ? 0.3 : 0.5; g.addColorStop(0, atStart ? 'rgba(0,0,0,0.92)' : 'rgba(0,0,0,' + lo + ')'); g.addColorStop(1, atStart ? 'rgba(0,0,0,' + lo + ')' : 'rgba(0,0,0,0.92)');
               g2.fillStyle = g; if (isX) g2.fillRect(a, 0, b, other); else g2.fillRect(0, a, other, b);
               g2.restore();
             };
@@ -235,7 +252,7 @@ jobs:
             frame = function (perf) {
               window.__uf = false;
               const r = orig.apply(this, arguments);
-              try { if (window.__uf && (mode === 'menu' || mode === 'loading')) sideFill(); } catch (e) {}
+              try { if (window.__uf && (mode === 'menu' || mode === 'loading' || (mode === 'done' && UI.screen !== 'failed'))) sideFill(); } catch (e) {}
               return r;
             };
           })();
