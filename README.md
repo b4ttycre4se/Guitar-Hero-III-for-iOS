@@ -38,4 +38,4 @@ The app is about 1.7 MB. No game files are included. You supply the `DATA` folde
   - **Other menus** (difficulty, options, training and practice, multiplayer, online, end-of-song screens): each is split into pages stacked top and bottom, drawn as torn-paper cards on the game's own poster wall. Pop-ups such as the pause menu and warnings are centred.
   - **Loading screen:** artwork, tip, LOADING word and progress bar stacked for a tall screen.
   - In landscape, the unused side areas are filled with a mirrored extension of the picture instead of black bars.
-- **Tappable helper buttons:** Select, Back, Up/Down, Bonus and Downloads are drawn along the bottom
+- **Tappable helper buttons:** Select, Back, Up/Down, Bonus and Downloads are drawn along the bottom.
