@@ -399,7 +399,7 @@ jobs:
           path = sys.argv[1]
           s = open(path, encoding='utf-8').read()
           ANCHOR = "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);"
-          NEEDS = ['function uiFrame()', 'function drawMain(', 'function drawSetlistGH(', 'function gmPills(']
+          NEEDS = ['function uiFrame()', 'function drawMain(', 'function drawSetlistGH(', 'function gmPills(', 'function optDraw(', 'function drawQuickDiff(', 'function drawTraining(']
           PORTRAIT = r"""
           (function () { try {
           const PF = { on: false, pass: null, lay: null, pills: null, safe: { t: 0, b: 0, k: '' } };
@@ -422,7 +422,8 @@ jobs:
           uiFrame = function () {
             if (PF.pass) {
               const d = view.dpr, W = view.W, H = view.H; let sc, ox, oy, vb;
-              if (PF.pass === 'list') { // the set list: scaled to the width of its paper, filling the screen downwards
+              if (PF.pass === 'two') { ({ sc, ox, oy, vb } = PF.two); }
+              else if (PF.pass === 'list') { // the set list: scaled to the width of its paper, filling the screen downwards
                 sc = W / 950; ox = W / 2 - 625 * sc; oy = Math.max(0, pfSafe().t - 20);
                 vb = { l: -ox / sc, r: (W - ox) / sc, t: -oy / sc, b: (H - oy) / sc };
               } else { // the main menu: its two pages, the left one (logo) above the right one (menu words)
@@ -486,6 +487,49 @@ jobs:
               pfPillsDraw();
             } catch (e) { PF.on = false; PF.pass = null; return pfDrawSetlistGH.apply(this, arguments); } finally { PF.on = false; }
           };
+          // every other menu: two pages, the picture on top and the words underneath. Each entry is [top page, bottom page] as x, y, width, height on the game's 1280x720 stage
+          const PF_PAGES = {
+            options: [[625, 0, 370, 620], [390, 45, 265, 580]],
+            qdiff: [[500, 40, 520, 600], [200, 195, 340, 340]],
+            training: [[430, 360, 450, 300], [450, 180, 375, 200]],
+            oaudio: [[610, 60, 400, 560], [255, 85, 410, 530]],
+            ogfx: [[640, 110, 400, 150], [330, 95, 620, 530]],
+            okeys: [[650, 40, 360, 130], [325, 115, 650, 520]],
+            oguitar: [[650, 40, 360, 130], [325, 115, 650, 520]],
+            olag: [[450, 40, 410, 350], [450, 380, 455, 150]],
+            octrl: [[140, 30, 500, 620], [605, 130, 485, 260]],
+            odata: [[445, 320, 390, 330], [500, 90, 265, 250]],
+            ocheats: [[230, 0, 820, 440], [335, 170, 330, 165]],
+            otop: [[240, 40, 420, 640], [555, 130, 440, 300]],
+            oname: [[240, 40, 420, 640], [550, 170, 610, 130]],
+          };
+          function pfTwo(self, fn, args, pages) {
+            const W = view.W, H = view.H, d = view.dpr, safe = pfSafe(), top = safe.t, end = H - Math.max(safe.b, 6) - 56, half = (end - top) / 2;
+            PF.on = true; PF.pills = null;
+            try {
+              g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over'; g2.fillStyle = '#000'; g2.fillRect(0, 0, W, H); g2.restore();
+              for (let i = 0; i < 2; i++) { // the bottom page is drawn last, so its touch areas are the ones that count
+                const c = pages[i], y0 = i ? top + half : 0, h = i ? H - y0 : top + half, inner = i ? half : h - top, sc = Math.min(W / c[2], inner / c[3]);
+                const ox = W / 2 - (c[0] + c[2] / 2) * sc, oy = (i ? y0 : top) + inner / 2 - (c[1] + c[3] / 2) * sc;
+                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.beginPath(); g2.rect(0, y0, W, h); g2.clip();
+                PF.pass = 'two'; PF.two = { sc, ox, oy, vb: { l: -ox / sc, r: (W - ox) / sc, t: (y0 - oy) / sc, b: (y0 + h - oy) / sc } };
+                try { fn.apply(self, args); } finally { PF.pass = null; g2.restore(); }
+              }
+              pfPillsDraw();
+            } finally { PF.pass = null; PF.on = false; }
+          }
+          function pfWrap(fn, name) {
+            return function () {
+              const pages = PF_PAGES[name || UI.screen];
+              const busy = (!name && OPT.warn) || (UI.screen === 'oguitar' && typeof wiz !== 'undefined' && wiz); // pop-ups keep the normal view
+              if (!pfPortrait() || !pages || busy) return fn.apply(this, arguments);
+              try { pfTwo(this, fn, arguments, pages); } catch (e) { console.log('two pages off: ' + e); PF.pass = null; PF.on = false; return fn.apply(this, arguments); }
+            };
+          }
+          optDraw = pfWrap(optDraw);
+          drawQuickDiff = pfWrap(drawQuickDiff, 'qdiff');
+          drawTraining = pfWrap(drawTraining, 'training');
+
           } catch (e) { console.log('portrait menus off: ' + e); } })();
           """
           missing = [n for n in NEEDS if s.count(n) != 1]
@@ -494,7 +538,7 @@ jobs:
           else:
               s = s.replace(ANCHOR, PORTRAIT + ANCHOR)
               open(path, 'w', encoding='utf-8').write(s)
-              print('patched: portrait main menu and set list')
+              print('patched: portrait two-page menus')
 
           __END_PATCH_PORTRAIT__
           python3 patch_portrait.py site/index.html | tee patch_portrait.log
