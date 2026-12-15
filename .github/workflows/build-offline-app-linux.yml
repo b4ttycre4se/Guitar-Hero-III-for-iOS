@@ -171,90 +171,27 @@ jobs:
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           { echo; echo "## Screen report"; echo; cat screen-report.txt; } >> "$GITHUB_STEP_SUMMARY" || true
 
-      - name: Download every game file into the app
+      - name: Keep the game files out of the app (the player picks their own copy)
         run: |
           set -euo pipefail
           cd work
-          cat > fetch_all.py <<'__END_FETCH_ALL__'
-          import json, os, sys, time, threading, urllib.request, urllib.parse
-          from concurrent.futures import ThreadPoolExecutor
-
-          info = json.load(open('site-info.json'))
-          origin = info['origin']
-          files = json.load(open('site/files.json'))
-          KEEP = ['content-type', 'cross-origin-opener-policy', 'cross-origin-embedder-policy', 'cross-origin-resource-policy']
-          total = sum(f.get('s', 0) for f in files)
-          lock = threading.Lock()
-          state = {'done': 0, 'bytes': 0, 'missing': []}
-          meta = {}
-
-          def url_for(p):
-              return origin + '/' + '/'.join(urllib.parse.quote(s) for s in p.split('/'))
-
-          def fetch(f):
-              p = f['p']; want = f.get('s')
-              out = os.path.join('site', p)
-              if os.path.isfile(out) and (want is None or os.path.getsize(out) == want):
-                  with lock:
-                      state['done'] += 1; state['bytes'] += os.path.getsize(out)
-                  return
-              os.makedirs(os.path.dirname(out), exist_ok=True)
-              tmp = out + '.part'
-              last = ''
-              for attempt in range(5):
-                  try:
-                      req = urllib.request.Request(url_for(p), headers={'User-Agent': 'Mozilla/5.0'})
-                      with urllib.request.urlopen(req, timeout=120) as r, open(tmp, 'wb') as w:
-                          while True:
-                              b = r.read(1 << 20)
-                              if not b: break
-                              w.write(b)
-                          h = {k: (r.headers.get(k) or '') for k in KEEP}
-                      n = os.path.getsize(tmp)
-                      if want is not None and n != want:
-                          raise IOError('size %d, expected %d' % (n, want))
-                      os.replace(tmp, out)
-                      with lock:
-                          meta[p] = h; state['done'] += 1; state['bytes'] += n
-                          if state['done'] % 25 == 0:
-                              print('%d/%d files, %.2f/%.2f GB' % (state['done'], len(files), state['bytes'] / 1e9, total / 1e9), flush=True)
-                      return
-                  except Exception as e:
-                      last = str(e)
-                      if getattr(e, 'code', None) == 404: break
-                      time.sleep(2 * (attempt + 1))
-              try: os.remove(tmp)
-              except OSError: pass
-              with lock:
-                  state['missing'].append('%s (%s)' % (p, last))
-
-          t0 = time.time()
-          with ThreadPoolExecutor(max_workers=6) as ex:
-              list(ex.map(fetch, files))
-
-          # let the phone server send the right content type for every file
-          have = set()
-          if os.path.isfile('headers.tsv'):
-              for line in open('headers.tsv', encoding='utf-8'):
-                  have.add(line.split('\t')[0])
-          with open('headers.tsv', 'a', encoding='utf-8') as w:
-              for p, h in meta.items():
-                  if '/' + p in have or any(c in p for c in '\t\r\n'): continue
-                  clean = lambda v: (v or '').replace('\t', ' ').replace('\r', ' ').replace('\n', ' ')
-                  w.write('\t'.join(['/' + p] + [clean(h[k]) for k in KEEP]) + '\n')
-
-          ok = not state['missing']
-          if ok: open('bundle-complete', 'w').write('1')
-          msg = '## Game files bundled into the app\n\nSaved **%d of %d** files, %.2f GB, in %d s.\n' % (state['done'], len(files), state['bytes'] / 1e9, time.time() - t0)
-          if not ok:
-              msg += '\n**%d files could not be downloaded** (the in-app Save for offline button stays as a backup):\n\n' % len(state['missing'])
-              msg += '\n'.join('- ' + m for m in state['missing'][:30]) + '\n'
-          print(msg)
-          open('fetch-summary.md', 'w').write(msg)
-          __END_FETCH_ALL__
-          python3 fetch_all.py
-          cat fetch-summary.md >> "$GITHUB_STEP_SUMMARY"
-          df -h . | tail -1
+          python3 - <<'__END_STRIP__'
+          import json, os
+          removed = 0
+          try:
+              files = json.load(open('site/files.json'))
+          except Exception:
+              files = []
+          for f in files:
+              q = os.path.join('site', f.get('p', ''))
+              if os.path.isfile(q):
+                  os.remove(q); removed += 1
+          if os.path.isfile('site/files.json'):
+              os.remove('site/files.json')
+          print('removed %d game files from the website copy' % removed)
+          __END_STRIP__
+          find site -type d -empty -delete || true
+          { echo; echo "## App contents"; echo; echo "Website copy without game files: $(du -sh site | cut -f1)"; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Customise the game page (credit removed, side fill, portrait wash)
         run: |
@@ -277,6 +214,10 @@ jobs:
           # 1. remove the "ported by" credit drawn on the main menu (and its clickable link)
           rep("{ // the porter's credit, bottom right; it opens the channel",
               "if (false) { // (credit removed)", 'ported-by credit')
+
+          # 1b. the EXIT item on the main menu closes the app (the app listens for this message)
+          rep("{ label: 'EXIT', at: exit, s: [1.1, 1], max: 420, hl: [-12, 0] },",
+              "{ label: 'EXIT', at: exit, s: [1.1, 1], max: 420, hl: [-12, 0], go: () => { gmChoose(); try { window.webkit.messageHandlers.exitApp.postMessage(1); } catch (e) {} } },", 'exit button')
 
           # 2. note when a menu frame was drawn letterboxed
           rep("UI.tf = { sc, ox, oy };", "UI.tf = { sc, ox, oy }; window.__uf = true;", 'letterbox flag')
@@ -384,7 +325,7 @@ jobs:
               FILL + "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);", 'side fill')
 
           open(path, 'w', encoding='utf-8').write(s)
-          print('patches applied:', n, 'of 4')
+          print('patches applied:', n)
           __END_PATCH_GAME__
           python3 patch_game.py site/index.html | tee patch.log
           { echo; echo "## Game page patches"; echo; sed 's/^/- /' patch.log; } >> "$GITHUB_STEP_SUMMARY" || true
@@ -436,7 +377,7 @@ jobs:
             }
             return pfUiFrame.apply(this, arguments);
           };
-          gmPills = function () { if (PF.on) { PF.pills = Array.prototype.slice.call(arguments); return; } return pfOrigPills.apply(this, arguments); }; // while a portrait layout draws, the helper pills wait and are placed along the bottom edge afterwards
+          gmPills = function () { window.__pfCap = PF.on; if (PF.on) { PF.pills = Array.prototype.slice.call(arguments); return; } return pfOrigPills.apply(this, arguments); }; // while a portrait layout draws, the helper pills wait and are placed along the bottom edge afterwards
           function pfRound(x, y, w, h, r) { g2.beginPath(); g2.moveTo(x + r, y); g2.arcTo(x + w, y, x + w, y + h, r); g2.arcTo(x + w, y + h, x, y + h, r); g2.arcTo(x, y + h, x, y, r); g2.arcTo(x, y, x + w, y, r); g2.closePath(); }
           function pfFlags() { window.__uf = false; window.__pf = true; }
           function pfPill(it, x, y, w, h) {
@@ -450,15 +391,15 @@ jobs:
             if (F.buttons) gmText(F.buttons, ch, -total / 2, -th / 2 + 0.5, { sx: 0.48, sy: 0.48, raw: true });
             gmText(F.title, it[0], -total / 2 + gw + 8, -th / 2 + 5, { sx: sx, sy: sx, rgba: [245, 232, 205, 255] });
           }
-          function pfPillsDraw() {
+          function pfPillsDraw(tray) {
             const a = PF.pills; PF.pills = null; window.__backRect = null; window.__pillBtns = []; window.__pillAt = performance.now();
             if (!a || !a[0] || !a[0].length || !skin || !skin.menu || !skin.menu.f.title) return;
             const W = view.W, H = view.H, d = view.dpr, h = 46, gap = 10, rank = { red: 0, strumbar: 1, green: 2 };
             const main = a[0].filter(i => i[1] in rank).sort((p, q) => rank[p[1]] - rank[q[1]]), extra = a[0].filter(i => !(i[1] in rank));
             const rows = [extra, main].filter(r => r.length), bottom = H - Math.max(pfSafe().b, 8) - 6, top = bottom - rows.length * h - (rows.length - 1) * gap;
             g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
-            const fade = g2.createLinearGradient(0, top - 28, 0, H); fade.addColorStop(0, 'rgba(10,7,5,0)'); fade.addColorStop(0.35, 'rgba(10,7,5,0.82)'); fade.addColorStop(1, 'rgba(10,7,5,0.96)');
-            g2.fillStyle = fade; g2.fillRect(0, top - 28, W, H - top + 28);
+            if (tray) { g2.fillStyle = 'rgba(12,8,6,0.93)'; g2.fillRect(0, top - 12, W, H - top + 12); g2.fillStyle = 'rgba(236,214,170,0.22)'; g2.fillRect(0, top - 12, W, 1.5); }
+            else { const fade = g2.createLinearGradient(0, top - 28, 0, H); fade.addColorStop(0, 'rgba(10,7,5,0)'); fade.addColorStop(0.35, 'rgba(10,7,5,0.82)'); fade.addColorStop(1, 'rgba(10,7,5,0.96)'); g2.fillStyle = fade; g2.fillRect(0, top - 28, W, H - top + 28); }
             const pw = Math.min(150, (W - gap * 4) / 3);
             rows.forEach((r, n) => {
               const y = top + n * (h + gap); let x = (W - r.length * pw - (r.length - 1) * gap) / 2;
@@ -495,53 +436,89 @@ jobs:
           };
           // every other menu: two pages, the picture on top and the words underneath. Each entry is [top page, bottom page] as x, y, width, height on the game's 1280x720 stage
           const PF_PAGES = {
-            options: [[625, 0, 370, 620], [390, 45, 265, 580]],
-            qdiff: [[500, 40, 520, 600], [200, 195, 340, 340]],
+            options: [[330, 25, 680, 640]],
+            qdiff: [[175, 0, 930, 720]],
             training: [[430, 360, 450, 300], [450, 180, 375, 200]],
-            oaudio: [[610, 60, 400, 560], [255, 85, 410, 530]],
-            ogfx: [[640, 110, 400, 150], [330, 95, 620, 530]],
-            okeys: [[650, 40, 360, 130], [325, 115, 650, 520]],
-            oguitar: [[650, 40, 360, 130], [325, 115, 650, 520]],
-            olag: [[450, 40, 410, 350], [450, 380, 455, 150]],
-            octrl: [[140, 30, 500, 620], [605, 130, 485, 260]],
-            odata: [[445, 320, 390, 330], [500, 90, 265, 250]],
-            ocheats: [[230, 0, 820, 440], [335, 170, 330, 165]],
-            otop: [[240, 40, 420, 640], [555, 130, 440, 300]],
-            oname: [[240, 40, 420, 640], [550, 170, 610, 130]],
+            oaudio: [[330, 30, 695, 690]],
+            ogfx: [[225, 0, 830, 720]],
+            okeys: [[250, 0, 780, 720]],
+            oguitar: [[250, 0, 780, 720]],
+            olag: [[380, 0, 620, 720]],
+            octrl: [[125, 20, 960, 645]],
+            odata: [[440, 0, 400, 720]],
+            ocheats: [[225, 0, 830, 445]],
+            otop: [[110, 20, 890, 650]],
+            oname: [[110, 20, 890, 650]],
           };
-          function pfTwo(self, fn, args, pages, over) { // over: a pop-up, drawn on top of whatever is already on the screen
-            const W = view.W, H = view.H, d = view.dpr, safe = pfSafe(), top = safe.t + 8, end = H - Math.max(safe.b, 8) - 74, n = pages.length, gap = 12, seg = (end - top - gap * (n - 1)) / n;
+          function pfTorn(x, y, w, h, sd) { // a ragged paper edge, the same every frame for the same card
+            const r = k => { const v = Math.sin(k * 127.1 + sd * 311.7) * 43758.5453; return v - Math.floor(v); }, e = 2.4, st = 9, P = []; let k = 0;
+            for (let u = 0; u < w; u += st) P.push([x + u, y + (r(k++) - 0.5) * 2 * e]);
+            for (let v = 0; v < h; v += st) P.push([x + w + (r(k++) - 0.5) * 2 * e, y + v]);
+            for (let u = w; u > 0; u -= st) P.push([x + u, y + h + (r(k++) - 0.5) * 2 * e]);
+            for (let v = h; v > 0; v -= st) P.push([x + (r(k++) - 0.5) * 2 * e, y + v]);
+            g2.beginPath(); P.forEach((q, i) => i ? g2.lineTo(q[0], q[1]) : g2.moveTo(q[0], q[1])); g2.closePath();
+          }
+          function pfBackdrop() { // the game's own poster wall, darkened, with a soft spotlight and a vignette
+            const W = view.W, H = view.H, d = view.dpr, T = skin && skin.menu && skin.menu.t;
+            g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+            g2.fillStyle = '#0d0906'; g2.fillRect(0, 0, W, H);
+            if (T && T.venueBg) { const k = Math.max(W / 1280, H / 720); gmSprite(T.venueBg, W / 2, H / 2, 1280 * k, 720 * k, { jx: 0.5, jy: 0.5 }); }
+            g2.fillStyle = 'rgba(10,6,4,0.4)'; g2.fillRect(0, 0, W, H);
+            const sp = g2.createRadialGradient(W / 2, H * 0.42, 0, W / 2, H * 0.42, H * 0.55); sp.addColorStop(0, 'rgba(255,214,150,0.22)'); sp.addColorStop(1, 'rgba(255,214,150,0)'); g2.fillStyle = sp; g2.fillRect(0, 0, W, H);
+            const vg = g2.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, H * 0.8); vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.72)'); g2.fillStyle = vg; g2.fillRect(0, 0, W, H);
+            g2.restore();
+          }
+          function pfCardShadow(x, y, w, h, sd) {
+            const d = view.dpr; g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.shadowColor = 'rgba(0,0,0,0.7)'; g2.shadowBlur = 20 * d; g2.shadowOffsetY = 7 * d; pfTorn(x, y, w, h, sd); g2.fillStyle = '#000'; g2.fill(); g2.restore();
+          }
+          function pfTape(x, y, w, h, i) { // two strips of tape across opposite corners, alternating sides from card to card
+            const T = skin && skin.menu && skin.menu.t, d = view.dpr; if (!T || !T.tapeH) return;
+            const tw = Math.min(88, w * 0.24), th = tw * 0.4, a = i % 2 ? 1 : -1, rot = -40 * a;
+            const sp = a === 1 ? [[x + 12, y + 8], [x + w - 12, y + h - 8]] : [[x + w - 12, y + 8], [x + 12, y + h - 8]];
+            g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+            for (const q of sp) { gmSprite(T.tapeH, q[0] + 2, q[1] + 3, tw, th, { jx: 0.5, jy: 0.5, rot, rgba: [0, 0, 0, 110] }); gmSprite(T.tapeH, q[0], q[1], tw, th, { jx: 0.5, jy: 0.5, rot }); }
+            g2.restore();
+          }
+          function pfWall(im, sc, ox, oy) { // the game's own wall carried above and below its 1280x720 stage by mirroring, so the screen is wall edge to edge
+            const d = view.dpr; g2.save(); g2.setTransform(d * sc, 0, 0, d * sc, d * ox, d * oy); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+            for (let m = -2; m <= 2; m++) if (m) gmSprite(im, 640, 360 + 720 * m, 1280, 720, { jx: 0.5, jy: 0.5, flipY: m % 2 !== 0 });
+            g2.restore();
+          }
+          function pfTwo(self, fn, args, pages, over, wall) { // over: a pop-up, drawn on top of whatever is already on the screen
+            const W = view.W, H = view.H, d = view.dpr, safe = pfSafe(), top = safe.t + 8, end = H - Math.max(safe.b, 8) - (over ? 74 : 86), n = pages.length, gap = over ? 12 : 22, seg = (end - top - gap * (n - 1)) / n, bgi = (!over && n === 1 && wall) ? wall() : null, flat = !!bgi; // flat: one poster drawn whole on the wall, no card around it
             PF.on = true; PF.pills = null;
             try {
               if (!over) {
                 g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
-                const bg = g2.createRadialGradient(W / 2, H * 0.45, 0, W / 2, H * 0.45, H * 0.65); bg.addColorStop(0, '#3a2a1f'); bg.addColorStop(1, '#0d0906');
-                g2.fillStyle = bg; g2.fillRect(0, 0, W, H); g2.restore();
+                g2.restore(); if (flat) { g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.fillStyle = '#0d0906'; g2.fillRect(0, 0, W, H); g2.restore(); } else pfBackdrop();
               }
               // cards are sized first so the stack sits centred with no big holes between them
-              const sizes = pages.map(c => { const sc = Math.min((W - 16) / c[2], seg / c[3]); return { sc, w: c[2] * sc, h: c[3] * sc }; });
-              let y = top + Math.max(0, (end - top - sizes.reduce((t, z) => t + z.h, 0) - gap * (n - 1)) / 2);
+              const sizes = pages.map(c => { const sc = Math.min((W - (over ? 16 : flat ? 0 : 26)) / c[2], seg / c[3]); return { sc, w: c[2] * sc, h: c[3] * sc }; });
+              let y = top + (over ? 0 : 6) + Math.max(0, (end - top - sizes.reduce((t, z) => t + z.h, 0) - gap * (n - 1)) / 2);
               for (let i = 0; i < n; i++) { // the bottom page is drawn last, so its touch areas are the ones that count
                 const c = pages[i], z = sizes[i], sc = z.sc, x = (W - z.w) / 2, ox = x - c[0] * sc, oy = y - c[1] * sc;
-                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); if (over) { g2.beginPath(); g2.rect(0, 0, W, H); } else pfRound(x, y, z.w, z.h, 14); g2.clip();
+                if (flat) pfWall(bgi, sc, ox, oy); else if (!over) pfCardShadow(x, y, z.w, z.h, i);
+                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); if (over || flat) { g2.beginPath(); g2.rect(0, 0, W, H); } else pfTorn(x, y, z.w, z.h, i); g2.clip();
                 PF.pass = 'two'; PF.two = { sc, ox, oy, vb: { l: -ox / sc, r: (W - ox) / sc, t: -oy / sc, b: (H - oy) / sc } };
-                try { fn.apply(self, args); } finally { PF.pass = null; g2.restore(); }
+                if (flat) { const fr = g2.fillRect; g2.fillRect = function (a, b, w, h) { if (w > 600 && h > 300 && this.fillStyle === '#000000') return; return fr.apply(this, arguments); }; } // the game blacks out its whole frame first: skip that so the wall stays
+                try { fn.apply(self, args); } finally { PF.pass = null; if (flat) delete g2.fillRect; g2.restore(); }
                 y += z.h + gap;
               }
-              pfPillsDraw(); pfFlags();
+              pfPillsDraw(!over); pfFlags();
             } finally { PF.pass = null; PF.on = false; }
           }
           const PF_POPUP = [[340, 70, 600, 560]]; // the pause menu's frame, used by pause and every warning
-          function pfWrap(fn, getPages, over) {
+          function pfWrap(fn, getPages, over, wall) {
             return function () {
               if (!pfPortrait() || PF.pass) return fn.apply(this, arguments);
-              try { const pages = getPages(); if (!pages) return fn.apply(this, arguments); pfTwo(this, fn, arguments, pages, over); }
+              try { const pages = getPages(); if (!pages) return fn.apply(this, arguments); pfTwo(this, fn, arguments, pages, over, wall); }
               catch (e) { console.log('two pages off: ' + e); PF.pass = null; PF.on = false; return fn.apply(this, arguments); }
             };
           }
-          const pfFixed = (pages, over) => fn => pfWrap(fn, () => pages, over);
-          optDraw = pfWrap(optDraw, () => (OPT.warn || (UI.screen === 'oguitar' && typeof wiz !== 'undefined' && wiz)) ? PF_POPUP : PF_PAGES[UI.screen]);
-          drawQuickDiff = pfFixed(PF_PAGES.qdiff)(drawQuickDiff);
+          const pfFixed = (pages, over, wall) => fn => pfWrap(fn, () => pages, over, wall);
+          const pfVenue = () => skin.menu.t.venueBg, pfNetWall = () => NET.art && NET.art.bg;
+          optDraw = pfWrap(optDraw, () => (OPT.warn || (UI.screen === 'oguitar' && typeof wiz !== 'undefined' && wiz)) ? PF_POPUP : PF_PAGES[UI.screen], false, () => { const T = skin.menu.t; return (UI.screen === 'otop' || UI.screen === 'oname') ? (T.trBg || T.venueBg) : T.venueBg; });
+          drawQuickDiff = pfFixed(PF_PAGES.qdiff, false, pfVenue)(drawQuickDiff);
           drawTraining = pfFixed(PF_PAGES.training)(drawTraining);
           // multiplayer
           drawMpCtrl = pfFixed([[200, 60, 880, 620]])(drawMpCtrl);
@@ -549,11 +526,11 @@ jobs:
           drawMpDiff = pfFixed([[190, 130, 380, 430], [790, 130, 380, 430]])(drawMpDiff); // player 1 above, player 2 below
           drawBossHelp = pfFixed([[200, 0, 480, 640], [480, 60, 580, 580]])(drawBossHelp);
           // online
-          drawOnline = pfFixed([[725, 90, 330, 450], [135, 40, 670, 560]])(drawOnline);
-          drawOnlineBox = pfWrap(drawOnlineBox, () => (UI.screen === 'onopts' || UI.screen === 'onacct') ? [[350, 20, 580, 620]] : [[480, 20, 320, 620]]);
-          drawOnlineList = pfFixed([[185, 35, 940, 600]])(drawOnlineList);
+          drawOnline = pfFixed([[725, 90, 330, 450], [135, 40, 595, 560]])(drawOnline);
+          drawOnlineBox = pfWrap(drawOnlineBox, () => (UI.screen === 'onopts' || UI.screen === 'onacct') ? [[350, 20, 580, 620]] : [[480, 20, 320, 620]], false, pfNetWall);
+          drawOnlineList = pfFixed([[185, 35, 940, 600]], false, pfNetWall)(drawOnlineList);
           drawOnlineBoard = pfFixed([[250, 50, 800, 370], [437, 140, 596, 470]])(drawOnlineBoard);
-          drawOnlineWait = pfFixed([[350, 160, 580, 440]])(drawOnlineWait);
+          drawOnlineWait = pfFixed([[350, 160, 580, 440]], false, pfNetWall)(drawOnlineWait);
           // practice
           drawPracticeSpeed = pfFixed([[380, 185, 520, 350]], true)(drawPracticeSpeed);
           drawPracticeSections = pfFixed([[200, 80, 700, 240], [180, 305, 920, 330]])(drawPracticeSections);
@@ -596,66 +573,47 @@ jobs:
           A = "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);"
           BLOCK = r"""
           (function () { try {
-            const BK = { down: null, last: -1000, hold: 0 };
+            const BK = { down: null, hold: 0 };
             const prevPills = gmPills;
-            gmPills = function () { window.__pillSeen = performance.now(); return prevPills.apply(this, arguments); };
-            const key = () => { try { return mode + '|' + UI.screen; } catch (e) { return ''; } };
-            function zone() {
-              const now = performance.now(), W = view.W, H = view.H;
-              if (H > W * 1.05 && now - (window.__pillAt || 0) < 500) return window.__backRect || null; // portrait: only the BACK button
-              if (now - (window.__pillSeen || 0) < 500) return { x0: W * 0.28, x1: W * 0.72, y0: H * 0.88, y1: H };
-              return null;
-            }
-            function press(k, kc) {
-              for (const type of ['keydown', 'keyup']) {
-                const ev = new KeyboardEvent(type, { key: k, code: k, bubbles: true, cancelable: true });
-                try { Object.defineProperty(ev, 'keyCode', { get: () => kc }); Object.defineProperty(ev, 'which', { get: () => kc }); } catch (e) {}
-                cv.dispatchEvent(ev);
+            gmPills = function () { // landscape: note where each helper button is, so it can be tapped (portrait notes its own in pfPillsDraw)
+              const r = prevPills.apply(this, arguments);
+              try { if (!window.__pfCap) landRects(arguments); } catch (e) {}
+              return r;
+            };
+            function landRects(a) {
+              const list = a[0], tf = UI.tf, F = skin.menu.f, S = 0.4, endW = 50, gap = a[3] || 150; if (!tf || !F.title || !list || !list.length) return;
+              let max = 0;
+              for (const it of list) {
+                let tx = 50 * S, tsx = 1.1 * S; const dm = gmDims(F.title, it[0], tsx, tsx); let w = dm.w;
+                if (w > 100) { const f = gmFit(F.title, it[0], tsx, tsx, 50, dm.h * S); tsx = f[0]; w = gmDims(F.title, it[0], tsx, tsx).w; }
+                if (it[1] === 'strumbar' || it[1] === 'start') tx += 50 * S;
+                max = Math.max(max, tx + w + 10 * S);
               }
+              const n = list.length; if ((max + S * endW * 2) * n + gap * S * (n - 1) > 925) max = (925 - gap * S * (n - 1)) / n - S * endW * 2;
+              let px = 640 - (n / 2) * max - 0.5 * gap * S * (n - 1); const rects = [], y0 = tf.oy + 628 * tf.sc, y1 = view.H;
+              for (const it of list) { rects.push({ x0: tf.ox + (px - 22) * tf.sc, x1: tf.ox + (px + max + 22) * tf.sc, y0, y1, b: it[1] }); px += gap * S + max; }
+              window.__pillBtns = rects; window.__pillAt = performance.now();
+            }
+            function hitBtn(e) { // the helper button under a tap, if any (not while a song is playing)
+              if (mode === 'playing' || performance.now() - (window.__pillAt || 0) > 500) return null;
+              const t = (e.changedTouches && e.changedTouches[0]) || e, r = cv.getBoundingClientRect(), x = t.clientX - r.left, y = t.clientY - r.top;
+              const b = (window.__pillBtns || []).find(q => x >= q.x0 && x <= q.x1 && y >= q.y0 && y <= q.y1);
+              return b ? { b: b, x: x } : null;
             }
             function down(e) {
-              if (view.H > view.W * 1.05 && mode !== 'playing' && performance.now() - (window.__pillAt || 0) < 500) { // portrait: every other button on the bar
-                const q = (e.changedTouches && e.changedTouches[0]) || e, c = cv.getBoundingClientRect(), px = q.clientX - c.left, py = q.clientY - c.top;
-                const hit = (window.__pillBtns || []).find(r => r.b !== 'red' && px >= r.x0 && px <= r.x1 && py >= r.y0 && py <= r.y1);
-                if (hit) {
-                  e.stopPropagation();
-                  if (e.type === 'pointerdown') uiInput(hit.b === 'strumbar' ? (px < (hit.x0 + hit.x1) / 2 ? 'up' : 'down') : hit.b === 'green' ? 'select' : hit.b);
-                  return;
-                }
-              }
-              const b = view.H > view.W * 1.05 && zone(); // a tap on BACK must not also reach a menu item behind it
-              if (b) { const q = (e.changedTouches && e.changedTouches[0]) || e, c = cv.getBoundingClientRect(), px = q.clientX - c.left, py = q.clientY - c.top; if (px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1) e.stopPropagation(); }
-              const now = performance.now(); if (now - BK.last < 400) return; BK.last = now; BK.down = null; clearTimeout(BK.hold);
-              const z = zone(); if (!z) return;
-              const t = (e.changedTouches && e.changedTouches[0]) || e, r = cv.getBoundingClientRect(), x = t.clientX - r.left, y = t.clientY - r.top;
-              if (x < z.x0 || x > z.x1 || y < z.y0 || y > z.y1) return;
-              BK.down = { key: key(), t: now };
-              BK.hold = setTimeout(() => { if (BK.down) { BK.down = null; location.reload(); } }, 1600); // hold 1.6 s: back to the start
+              const h = hitBtn(e); if (!h) return;
+              e.stopPropagation(); // the tap belongs to the button, not to a menu item behind it
+              if (e.type !== 'pointerdown') return;
+              if (h.b.b === 'red') { BK.down = performance.now(); clearTimeout(BK.hold); BK.hold = setTimeout(() => { if (BK.down) { BK.down = null; location.reload(); } }, 1600); } // hold BACK 1.6 s: back to the start
+              else uiInput(h.b.b === 'strumbar' ? (h.x < (h.b.x0 + h.b.x1) / 2 ? 'up' : 'down') : h.b.b === 'green' ? 'select' : h.b.b); // UP/DOWN: left half up, right half down
             }
             function up() {
-              if (!BK.down) return; clearTimeout(BK.hold);
-              const d = BK.down; BK.down = null; if (performance.now() - d.t > 1200) return;
-              setTimeout(() => { // only when the game did not already act on the tap
-                if (key() !== d.key) return; press('Escape', 27);
-                setTimeout(() => { if (key() === d.key) press('Backspace', 8); }, 250);
-              }, 200);
+              if (BK.down === null) return; clearTimeout(BK.hold);
+              const dt = performance.now() - BK.down; BK.down = null; if (dt < 1200) uiInput('back');
             }
             const opt = { capture: true, passive: true };
             ['pointerdown', 'touchstart', 'mousedown'].forEach(n => window.addEventListener(n, down, opt));
             ['pointerup', 'touchend', 'mouseup'].forEach(n => window.addEventListener(n, up, opt));
-
-            // loading screens only: soft wash instead of black bars. Never over menus that draw their own portrait layout
-            const GF = { at: 0, k: '', pic: null };
-            function genFill() {
-              const W = cv.width, H = cv.height; if (H < W * 1.05) return;
-              const now = performance.now(), k = W + 'x' + H;
-              if (now - GF.at > 120 || GF.k !== k) {
-                GF.at = now; GF.k = k; GF.pic = sfPicRows(g2, H, 0, H);
-                if (GF.pic && (GF.pic[0] < H * 0.04 || GF.pic[1] > H * 0.96)) GF.pic = null;
-                if (GF.pic) { sfShrink(cv, 0, GF.pic[0], W, GF.pic[1] - GF.pic[0], SF.sm); sfSmooth(); }
-              }
-              if (GF.pic) sfPaint(g2, W, H, GF.pic[0], GF.pic[1]);
-            }
             // song loading screen in portrait: full-screen red, with the picture, tip, LOADING word and bar stacked
             const wide = loadingStage, LP = { a: document.createElement('canvas'), b: document.createElement('canvas') };
             function cut(cv2, r, notch) { // a piece of the loading picture (1280x720 units) with soft edges
@@ -692,10 +650,15 @@ jobs:
               if (note && f) { drawText(f, note, W / 2 + 2, by + 40, 20, '#000000', 'center', W * 0.9); drawText(f, note, W / 2, by + 38, 20, '#ffffff', 'center', W * 0.9); }
               g2.restore(); window.__uf = false; window.__pf = true;
             };
-            const prevFrame = frame;
-            frame = function (perf) {
-              const r = prevFrame.apply(this, arguments);
-              try { if (!window.__uf && !window.__pf) genFill(); } catch (e) {}
+            const mainDraw = drawMain; // a very small credit on the main menu
+            drawMain = function () {
+              const r = mainDraw.apply(this, arguments);
+              try {
+                const cn = g2.canvas, box = cn.getBoundingClientRect(), W = box.width, H = box.height, t = 'Ported to iOS by b4ttycre4se';
+                g2.save(); g2.setTransform(cn.width / W, 0, 0, cn.width / W, 0, 0); g2.globalAlpha = 0.55; g2.fillStyle = '#eadfc4'; g2.font = '600 10px -apple-system, Helvetica, sans-serif'; g2.shadowColor = 'rgba(0,0,0,0.85)'; g2.shadowBlur = 3;
+                if (H > W * 1.05) { g2.textAlign = 'center'; g2.fillText(t, W / 2, H - 8); } else { g2.textAlign = 'right'; g2.fillText(t, W - 12, H - 9); }
+                g2.restore();
+              } catch (e) {}
               return r;
             };
           } catch (e) { console.log('back button off: ' + e); } })();
@@ -723,8 +686,8 @@ jobs:
 
           OfflineApp_FILES = main.m AppDelegate.m GameController.m server.c
           OfflineApp_FRAMEWORKS = UIKit WebKit AVFoundation Foundation
-          OfflineApp_OBJCFLAGS = -fobjc-arc
-          OfflineApp_CFLAGS = -O2
+          OfflineApp_OBJCFLAGS = -fobjc-arc -Wno-deprecated-declarations
+          OfflineApp_CFLAGS = -O2 -Wno-deprecated-declarations
 
           include $(THEOS_MAKE_PATH)/application.mk
           __END_MAKEFILE__
@@ -788,55 +751,13 @@ jobs:
           static const unsigned short kPort = 8777;
           static NSString *gSiteOrigin = nil;
 
-          // Called by the local server when a file is not in the app yet: download it once from the live site.
-          static int fetchFromSite(const char *target, remote_result *out) {
-              @autoreleasepool {
-                  if (!gSiteOrigin || !target) return -1;
-                  NSString *t = [NSString stringWithUTF8String:target];
-                  if (!t) return -1;
-                  NSURL *url = [NSURL URLWithString:[gSiteOrigin stringByAppendingString:t]];
-                  if (!url) return -1;
-                  NSURLRequest *req = [NSURLRequest requestWithURL:url
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:120];
-                  __block NSData *body = nil;
-                  __block NSHTTPURLResponse *http = nil;
-                  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                  NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
-                      completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
-                          if (!error && [resp isKindOfClass:[NSHTTPURLResponse class]]) {
-                              body = data;
-                              http = (NSHTTPURLResponse *)resp;
-                          }
-                          dispatch_semaphore_signal(sem);
-                      }];
-                  [task resume];
-                  if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_SEC)) != 0) {
-                      [task cancel];
-                      return -1;
-                  }
-                  if (!http || http.statusCode != 200 || !body) return -1;
-
-                  size_t len = (size_t)body.length;
-                  out->data = (unsigned char *)malloc(len > 0 ? len : 1);
-                  if (!out->data) return -1;
-                  if (len > 0) memcpy(out->data, body.bytes, len);
-                  out->len = len;
-                  NSString *ct = [http valueForHTTPHeaderField:@"Content-Type"];
-                  NSString *coop = [http valueForHTTPHeaderField:@"Cross-Origin-Opener-Policy"];
-                  NSString *coep = [http valueForHTTPHeaderField:@"Cross-Origin-Embedder-Policy"];
-                  NSString *corp = [http valueForHTTPHeaderField:@"Cross-Origin-Resource-Policy"];
-                  strlcpy(out->ctype, ct ? ct.UTF8String : "", sizeof out->ctype);
-                  strlcpy(out->coop, coop ? coop.UTF8String : "", sizeof out->coop);
-                  strlcpy(out->coep, coep ? coep.UTF8String : "", sizeof out->coep);
-                  strlcpy(out->corp, corp ? corp.UTF8String : "", sizeof out->corp);
-                  return 0;
-              }
-          }
-
-          @interface GameController () <WKNavigationDelegate, WKUIDelegate>
+          @interface GameController () <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIDocumentPickerDelegate>
           @property (nonatomic, strong) WKWebView *web;
           @property (nonatomic, copy) NSString *startPath;
+          @property (nonatomic, copy) NSString *cachePath;
+          @property (nonatomic, strong) NSURL *gameURL;
+          @property (nonatomic, strong) UIView *setupView;
+          @property (nonatomic, strong) UILabel *setupNote;
           @end
 
           @implementation GameController
@@ -871,12 +792,13 @@ jobs:
                                                                        inDomains:NSUserDomainMask] firstObject];
               NSURL *cacheURL = [support URLByAppendingPathComponent:@"sitecache" isDirectory:YES];
               [[NSFileManager defaultManager] createDirectoryAtURL:cacheURL withIntermediateDirectories:YES attributes:nil error:nil];
+              self.cachePath = cacheURL.path;
 
               char err[256] = {0};
               int rc = offline_server_start([[bundle stringByAppendingPathComponent:@"site"] fileSystemRepresentation],
                                             [cacheURL.path fileSystemRepresentation],
                                             [[bundle stringByAppendingPathComponent:@"headers.tsv"] fileSystemRepresentation],
-                                            kPort, fetchFromSite, err, sizeof err);
+                                            kPort, NULL, err, sizeof err);
               if (rc != 0) return [NSString stringWithUTF8String:err];
               return nil;
           }
@@ -896,7 +818,16 @@ jobs:
                   return;
               }
 
+              if ([self restoreGameFolder]) [self launchGame]; else [self showSetup:nil];
+          }
+
+          // Starts the game itself (after the player's game folder is known).
+          - (void)launchGame {
+              if (self.web) return;
+              [self.setupView removeFromSuperview];
+              self.setupView = nil;
               WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+              [config.userContentController addScriptMessageHandler:self name:@"exitApp"];
               // Turns off iOS text selection for the page, which is what shows the magnifier on a double tap and hold.
               if ([config.preferences respondsToSelector:NSSelectorFromString(@"setTextInteractionEnabled:")]) {
                   [config.preferences setValue:@NO forKey:@"textInteractionEnabled"];
@@ -950,6 +881,136 @@ jobs:
               NSString *urlString = [NSString stringWithFormat:@"http://127.0.0.1:%u%@", (unsigned)kPort, self.startPath];
               NSURL *url = [NSURL URLWithString:urlString];
               if (url) [self.web loadRequest:[NSURLRequest requestWithURL:url]];
+          }
+
+          // ---------- the player's own copy of the game ----------
+          static NSString *const kFolderBookmark = @"gameFolderBookmark";
+
+          - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+              if (![message.name isEqualToString:@"exitApp"]) return;
+              [[UIApplication sharedApplication] performSelector:NSSelectorFromString(@"suspend")]; // back to the Home Screen
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ exit(0); });
+          }
+
+          // Looks inside the picked folder, lists its files for the game and points the local server at it. Nothing is copied.
+          - (BOOL)useFolder:(NSURL *)url save:(BOOL)save problem:(NSString **)problem {
+              if (self.gameURL) [self.gameURL stopAccessingSecurityScopedResource];
+              self.gameURL = nil;
+              [url startAccessingSecurityScopedResource];
+              NSFileManager *fm = [NSFileManager defaultManager];
+              BOOL isDir = NO;
+              if (![fm fileExistsAtPath:[url.path stringByAppendingPathComponent:@"DATA"] isDirectory:&isDir] || !isDir) {
+                  [url stopAccessingSecurityScopedResource];
+                  if (problem) *problem = @"That folder has no DATA folder inside. Choose the Guitar Hero III folder that holds GH3.exe and DATA.";
+                  return NO;
+              }
+              NSArray<NSString *> *subs = [fm subpathsOfDirectoryAtPath:url.path error:nil];
+              NSMutableArray *list = [NSMutableArray array];
+              for (NSString *rel in subs) {
+                  if ([rel hasPrefix:@"."] || [rel containsString:@"/."]) continue;
+                  NSDictionary *at = [fm attributesOfItemAtPath:[url.path stringByAppendingPathComponent:rel] error:nil];
+                  if (!at || ![at[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
+                  [list addObject:@{@"p": rel, @"s": at[NSFileSize] ?: @0}];
+              }
+              if (!list.count) {
+                  [url stopAccessingSecurityScopedResource];
+                  if (problem) *problem = @"No game files were found in that folder.";
+                  return NO;
+              }
+              NSData *json = [NSJSONSerialization dataWithJSONObject:list options:0 error:nil];
+              if (!json || !self.cachePath || ![json writeToFile:[self.cachePath stringByAppendingPathComponent:@"files.json"] atomically:YES]) {
+                  [url stopAccessingSecurityScopedResource];
+                  if (problem) *problem = @"The game files could not be listed. Try choosing the folder again.";
+                  return NO;
+              }
+              offline_server_set_game_dir(url.path.fileSystemRepresentation);
+              self.gameURL = url;
+              if (save) {
+                  NSData *bm = [url bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:nil];
+                  if (bm) [[NSUserDefaults standardUserDefaults] setObject:bm forKey:kFolderBookmark];
+              }
+              return YES;
+          }
+
+          - (BOOL)restoreGameFolder {
+              NSData *bm = [[NSUserDefaults standardUserDefaults] dataForKey:kFolderBookmark];
+              if (!bm) return NO;
+              BOOL stale = NO;
+              NSURL *url = [NSURL URLByResolvingBookmarkData:bm options:0 relativeToURL:nil bookmarkDataIsStale:&stale error:nil];
+              if (!url) return NO;
+              return [self useFolder:url save:stale problem:nil];
+          }
+
+          - (void)chooseFolder {
+              UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.folder"] inMode:UIDocumentPickerModeOpen];
+              picker.delegate = self;
+              picker.allowsMultipleSelection = NO;
+              [self presentViewController:picker animated:YES completion:nil];
+          }
+
+          - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+              NSURL *url = urls.firstObject;
+              if (!url) return;
+              NSString *problem = nil;
+              if ([self useFolder:url save:YES problem:&problem]) [self launchGame];
+              else [self showSetup:problem];
+          }
+
+          - (void)showSetup:(NSString *)problem {
+              if (!self.setupView) {
+                  UIView *v = [[UIView alloc] initWithFrame:self.view.bounds];
+                  v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                  v.backgroundColor = [UIColor colorWithRed:0.05 green:0.035 blue:0.03 alpha:1];
+                  UILabel *title = [[UILabel alloc] init];
+                  title.text = @"GUITAR HERO III";
+                  title.font = [UIFont systemFontOfSize:30 weight:UIFontWeightHeavy];
+                  title.textColor = [UIColor colorWithRed:0.93 green:0.82 blue:0.55 alpha:1];
+                  title.textAlignment = NSTextAlignmentCenter;
+                  UILabel *body = [[UILabel alloc] init];
+                  body.text = @"To play, choose your own copy of Guitar Hero III (PC, USA).\n\nPick the folder that holds GH3.exe and the DATA folder. The game files stay on your device and are not included in this app.";
+                  body.numberOfLines = 0;
+                  body.font = [UIFont systemFontOfSize:16];
+                  body.textColor = [UIColor colorWithWhite:0.85 alpha:1];
+                  body.textAlignment = NSTextAlignmentCenter;
+                  UILabel *note = [[UILabel alloc] init];
+                  note.numberOfLines = 0;
+                  note.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+                  note.textColor = [UIColor colorWithRed:0.95 green:0.45 blue:0.4 alpha:1];
+                  note.textAlignment = NSTextAlignmentCenter;
+                  self.setupNote = note;
+                  UIButton *go = [UIButton buttonWithType:UIButtonTypeSystem];
+                  [go setTitle:@"Choose game folder" forState:UIControlStateNormal];
+                  go.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+                  [go setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                  go.backgroundColor = [UIColor colorWithRed:0.72 green:0.2 blue:0.15 alpha:1];
+                  go.layer.cornerRadius = 24;
+                  [go.heightAnchor constraintEqualToConstant:48].active = YES;
+                  [go addTarget:self action:@selector(chooseFolder) forControlEvents:UIControlEventTouchUpInside];
+                  UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, body, note, go]];
+                  stack.axis = UILayoutConstraintAxisVertical;
+                  stack.spacing = 20;
+                  stack.translatesAutoresizingMaskIntoConstraints = NO;
+                  [v addSubview:stack];
+                  UILabel *credit = [[UILabel alloc] init];
+                  credit.text = @"Ported to iOS by b4ttycre4se";
+                  credit.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+                  credit.textColor = [UIColor colorWithWhite:0.5 alpha:1];
+                  credit.textAlignment = NSTextAlignmentCenter;
+                  credit.translatesAutoresizingMaskIntoConstraints = NO;
+                  [v addSubview:credit];
+                  [NSLayoutConstraint activateConstraints:@[
+                      [stack.centerYAnchor constraintEqualToAnchor:v.centerYAnchor],
+                      [stack.centerXAnchor constraintEqualToAnchor:v.centerXAnchor],
+                      [stack.widthAnchor constraintEqualToAnchor:v.widthAnchor constant:-64],
+                      [stack.widthAnchor constraintLessThanOrEqualToConstant:460],
+                      [credit.centerXAnchor constraintEqualToAnchor:v.centerXAnchor],
+                      [credit.bottomAnchor constraintEqualToAnchor:v.safeAreaLayoutGuide.bottomAnchor constant:-12]
+                  ]];
+                  self.setupView = v;
+                  [self.view addSubview:v];
+              }
+              self.setupNote.text = problem ?: @"";
+              [self.view bringSubviewToFront:self.setupView];
           }
 
           // Turns off the double-tap zoom, long-press and magnifier gestures that WebKit adds to the page view.
@@ -1054,6 +1115,9 @@ jobs:
           int offline_server_start(const char *site_dir, const char *cache_dir, const char *headers_file,
                                    unsigned short port, remote_fetch_fn fetcher, char *err, size_t errlen);
 
+          /* The folder the player picked: files are read from here and never copied. */
+          void offline_server_set_game_dir(const char *dir);
+
           #ifdef OFFLINE_SERVER_TEST
           void offline_server_test_kill_listener(void);
           #endif
@@ -1101,6 +1165,7 @@ jobs:
           static size_t g_meta_n = 0;
           static char g_site[PATH_BUF];
           static char g_cache[PATH_BUF];
+          static char g_game[PATH_BUF];
           static remote_fetch_fn g_fetch = NULL;
           static unsigned short g_port = 0;
           static volatile int g_listen_fd = -1;
@@ -1472,6 +1537,10 @@ jobs:
                       if (m) meta = *m;
                   }
               }
+              /* 1b) the player's own game folder */
+              if (src.fd < 0 && g_game[0] && snprintf(file, sizeof file, "%s%s", g_game, path) < (int)sizeof file) {
+                  src.fd = open_regular(file, &src.size);
+              }
               /* 2) saved on the phone earlier */
               if (src.fd < 0 && snprintf(file, sizeof file, "%s%s", g_cache, path) < (int)sizeof file) {
                   src.fd = open_regular(file, &src.size);
@@ -1605,6 +1674,12 @@ jobs:
                   pthread_attr_destroy(&attr);
               }
               return NULL;
+          }
+
+          void offline_server_set_game_dir(const char *dir) {
+              copy_str(g_game, sizeof g_game, dir ? dir : "");
+              size_t n = strlen(g_game);
+              while (n > 1 && g_game[n - 1] == '/') g_game[--n] = 0;
           }
 
           int offline_server_start(const char *site_dir, const char *cache_dir, const char *headers_file,
@@ -1963,7 +2038,7 @@ jobs:
           mv site Payload/OfflineApp.app/site
           cp headers.tsv site-info.json cleanup.js Payload/OfflineApp.app/
           # every file is inside the app, so the Save for offline button is not needed
-          if [ -f bundle-complete ]; then sed -i '1i window.__offSave = true;' Payload/OfflineApp.app/cleanup.js; fi
+          sed -i '1i window.__offSave = true;' Payload/OfflineApp.app/cleanup.js # no download button: the game files come from the player's own folder
           cat > icon180.b64 <<'__END_ICON_B64__'
           iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAMAAAAKE/YAAAABHGlDQ1BJQ0MgUHJvZmlsZQAAeJxjYGDiyUnOLWYSYGDIzSspCnJ3
           UoiIjFJgv8PAyCDJwMygyWCZmFxc4BgQ4MOAE3y7BlQNBJd1QWbhVocVcKWkFicD6T9AHJdcUFTCwMAYA2Rzl5cUgNgZQLZIUjaY
