@@ -6,7 +6,7 @@
 An unofficial iPhone and iPad port of **Guitar Hero III: Legends of Rock** (PC, USA release), with portrait menus, touch controls and a native app shell. It plays from your own game files.
 
 <a href="https://en.wikipedia.org/wiki/Guitar_Hero_III:_Legends_of_Rock">
-  <img src="docs/cover.jpg" alt="Guitar Hero III: Legends of Rock cover art" width="260">
+  <img src="https://upload.wikimedia.org/wikipedia/en/9/93/Guitar-hero-iii-cover-image.jpg" alt="Guitar Hero III: Legends of Rock cover art" width="260">
 </a>
 
 [![Latest release](https://img.shields.io/github/v/release/b4ttycre4se/gh3-app?label=release&color=brightgreen)](https://github.com/b4ttycre4se/gh3-app/releases/latest)
