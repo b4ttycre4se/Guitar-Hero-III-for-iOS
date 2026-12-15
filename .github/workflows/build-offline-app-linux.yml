@@ -399,7 +399,7 @@ jobs:
           path = sys.argv[1]
           s = open(path, encoding='utf-8').read()
           ANCHOR = "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);"
-          NEEDS = ['function uiFrame()', 'function drawMain(', 'function drawSetlistGH(', 'function gmPills(', 'function optDraw(', 'function drawQuickDiff(', 'function drawTraining(']
+          NEEDS = ['function uiFrame()', 'function drawMain(', 'function drawSetlistGH(', 'function gmPills(', 'function optDraw(', 'function drawQuickDiff(', 'function drawTraining(', 'function drawMpCtrl(', 'function drawMpMode(', 'function drawMpDiff(', 'function drawBossHelp(', 'function drawOnline(', 'function drawOnlineBox(', 'function drawOnlineList(', 'function drawOnlineBoard(', 'function drawOnlineWait(', 'function drawPracticeSpeed(', 'function drawPracticeSections(', 'function drawSummary(', 'function drawDetail(', 'function drawFailed(', 'function drawPause(', 'function drawPanel(', 'function drawNetSetlistBar(']
           PORTRAIT = r"""
           (function () { try {
           const PF = { on: false, pass: null, lay: null, pills: null, safe: { t: 0, b: 0, k: '' } };
@@ -503,32 +503,60 @@ jobs:
             otop: [[240, 40, 420, 640], [555, 130, 440, 300]],
             oname: [[240, 40, 420, 640], [550, 170, 610, 130]],
           };
-          function pfTwo(self, fn, args, pages) {
-            const W = view.W, H = view.H, d = view.dpr, safe = pfSafe(), top = safe.t, end = H - Math.max(safe.b, 6) - 56, half = (end - top) / 2;
+          function pfTwo(self, fn, args, pages, over) { // over: a pop-up, drawn on top of whatever is already on the screen
+            const W = view.W, H = view.H, d = view.dpr, safe = pfSafe(), top = safe.t, end = H - Math.max(safe.b, 6) - 56, n = pages.length, seg = (end - top) / n;
             PF.on = true; PF.pills = null;
             try {
-              g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over'; g2.fillStyle = '#000'; g2.fillRect(0, 0, W, H); g2.restore();
-              for (let i = 0; i < 2; i++) { // the bottom page is drawn last, so its touch areas are the ones that count
-                const c = pages[i], y0 = i ? top + half : 0, h = i ? H - y0 : top + half, inner = i ? half : h - top, sc = Math.min(W / c[2], inner / c[3]);
-                const ox = W / 2 - (c[0] + c[2] / 2) * sc, oy = (i ? y0 : top) + inner / 2 - (c[1] + c[3] / 2) * sc;
-                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.beginPath(); g2.rect(0, y0, W, h); g2.clip();
-                PF.pass = 'two'; PF.two = { sc, ox, oy, vb: { l: -ox / sc, r: (W - ox) / sc, t: (y0 - oy) / sc, b: (y0 + h - oy) / sc } };
+              if (!over) { g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over'; g2.fillStyle = '#000'; g2.fillRect(0, 0, W, H); g2.restore(); }
+              for (let i = 0; i < n; i++) { // the bottom page is drawn last, so its touch areas are the ones that count
+                const c = pages[i], y0 = i ? top + i * seg : 0, y1 = i === n - 1 ? H : top + (i + 1) * seg, sc = Math.min(W / c[2], seg / c[3]);
+                const ox = W / 2 - (c[0] + c[2] / 2) * sc, oy = top + (i + 0.5) * seg - (c[1] + c[3] / 2) * sc;
+                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.beginPath(); g2.rect(0, y0, W, y1 - y0); g2.clip();
+                PF.pass = 'two'; PF.two = { sc, ox, oy, vb: { l: -ox / sc, r: (W - ox) / sc, t: (y0 - oy) / sc, b: (y1 - oy) / sc } };
                 try { fn.apply(self, args); } finally { PF.pass = null; g2.restore(); }
               }
               pfPillsDraw();
             } finally { PF.pass = null; PF.on = false; }
           }
-          function pfWrap(fn, name) {
+          const PF_POPUP = [[340, 70, 600, 560]]; // the pause menu's frame, used by pause and every warning
+          function pfWrap(fn, getPages, over) {
             return function () {
-              const pages = PF_PAGES[name || UI.screen];
-              const busy = (!name && OPT.warn) || (UI.screen === 'oguitar' && typeof wiz !== 'undefined' && wiz); // pop-ups keep the normal view
-              if (!pfPortrait() || !pages || busy) return fn.apply(this, arguments);
-              try { pfTwo(this, fn, arguments, pages); } catch (e) { console.log('two pages off: ' + e); PF.pass = null; PF.on = false; return fn.apply(this, arguments); }
+              if (!pfPortrait() || PF.pass) return fn.apply(this, arguments);
+              try { const pages = getPages(); if (!pages) return fn.apply(this, arguments); pfTwo(this, fn, arguments, pages, over); }
+              catch (e) { console.log('two pages off: ' + e); PF.pass = null; PF.on = false; return fn.apply(this, arguments); }
             };
           }
-          optDraw = pfWrap(optDraw);
-          drawQuickDiff = pfWrap(drawQuickDiff, 'qdiff');
-          drawTraining = pfWrap(drawTraining, 'training');
+          const pfFixed = (pages, over) => fn => pfWrap(fn, () => pages, over);
+          optDraw = pfWrap(optDraw, () => (OPT.warn || (UI.screen === 'oguitar' && typeof wiz !== 'undefined' && wiz)) ? PF_POPUP : PF_PAGES[UI.screen]);
+          drawQuickDiff = pfFixed(PF_PAGES.qdiff)(drawQuickDiff);
+          drawTraining = pfFixed(PF_PAGES.training)(drawTraining);
+          // multiplayer
+          drawMpCtrl = pfFixed([[200, 60, 880, 620]])(drawMpCtrl);
+          drawMpMode = pfFixed([[300, 60, 760, 360], [340, 440, 340, 180]])(drawMpMode);
+          drawMpDiff = pfFixed([[190, 130, 380, 430], [790, 130, 380, 430]])(drawMpDiff); // player 1 above, player 2 below
+          drawBossHelp = pfFixed([[200, 0, 480, 640], [480, 60, 580, 580]])(drawBossHelp);
+          // online
+          drawOnline = pfFixed([[725, 90, 330, 450], [135, 40, 670, 560]])(drawOnline);
+          drawOnlineBox = pfWrap(drawOnlineBox, () => (UI.screen === 'onopts' || UI.screen === 'onacct') ? [[350, 20, 580, 620]] : [[480, 20, 320, 620]]);
+          drawOnlineList = pfFixed([[185, 35, 940, 600]])(drawOnlineList);
+          drawOnlineBoard = pfFixed([[250, 50, 800, 370], [437, 140, 596, 470]])(drawOnlineBoard);
+          drawOnlineWait = pfFixed([[350, 160, 580, 440]])(drawOnlineWait);
+          // practice
+          drawPracticeSpeed = pfFixed([[380, 185, 520, 350]], true)(drawPracticeSpeed);
+          drawPracticeSections = pfFixed([[200, 80, 700, 240], [180, 305, 920, 330]])(drawPracticeSections);
+          // end of a song, pause and the other pop-ups
+          drawSummary = pfFixed([[100, 0, 570, 720], [640, 60, 570, 620]])(drawSummary);
+          drawDetail = pfFixed([[129, 0, 1016, 720]])(drawDetail);
+          drawFailed = pfFixed(PF_POPUP, true)(drawFailed);
+          drawPause = pfFixed(PF_POPUP, true)(drawPause);
+          drawPanel = pfWrap(drawPanel, () => { const n = Math.min(UI.items.length, 8), h = 190 + UI.lines.length * 38 + (UI.screen === 'results' && UI.stars ? 56 : 0) + n * 62, y = Math.max(30, 360 - h / 2); return [[320, y - 30, 640, h + 80]]; }, true);
+          const pfBar = drawNetSetlistBar; // the online match's bar stays at the top of the portrait set list
+          drawNetSetlistBar = function () {
+            if (!pfPortrait()) return pfBar.apply(this, arguments);
+            const sc = view.W / 820;
+            PF.pass = 'two'; PF.two = { sc, ox: view.W / 2 - 640 * sc, oy: pfSafe().t, vb: { l: 230, r: 1050, t: 0, b: 90 } };
+            g2.save(); try { pfBar.apply(this, arguments); } finally { PF.pass = null; g2.restore(); }
+          };
 
           } catch (e) { console.log('portrait menus off: ' + e); } })();
           """
