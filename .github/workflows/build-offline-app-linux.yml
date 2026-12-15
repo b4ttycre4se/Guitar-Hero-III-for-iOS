@@ -888,7 +888,10 @@ jobs:
 
           - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
               if (![message.name isEqualToString:@"exitApp"]) return;
+              #pragma clang diagnostic push
+              #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
               [[UIApplication sharedApplication] performSelector:NSSelectorFromString(@"suspend")]; // back to the Home Screen
+              #pragma clang diagnostic pop
               dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ exit(0); });
           }
 
