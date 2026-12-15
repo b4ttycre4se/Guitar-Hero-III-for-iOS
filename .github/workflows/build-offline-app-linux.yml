@@ -373,7 +373,7 @@ jobs:
           (function () {
             const orig = frame;
             frame = function (perf) {
-              window.__uf = false;
+              window.__uf = false; window.__pf = false;
               const r = orig.apply(this, arguments);
               try { if (window.__uf && (mode === 'menu' || mode === 'loading' || (mode === 'done' && UI.screen !== 'failed'))) sideFill(); } catch (e) {}
               return r;
@@ -437,28 +437,34 @@ jobs:
             return pfUiFrame.apply(this, arguments);
           };
           gmPills = function () { if (PF.on) { PF.pills = Array.prototype.slice.call(arguments); return; } return pfOrigPills.apply(this, arguments); }; // while a portrait layout draws, the helper pills wait and are placed along the bottom edge afterwards
-          function pfPillW(list, gap) { // the width the game's pill row takes, in stage units (the same sums as gmPills)
-            const F = skin.menu.f, S = 0.4, endW = 50; gap = gap || 150; if (!F.title || !list.length) return 0; let max = 0;
-            for (const it of list) {
-              let tx = 50 * S, tsx = 1.1 * S; const dm = gmDims(F.title, it[0], tsx, tsx); let w = dm.w;
-              if (w > 100) { const f = gmFit(F.title, it[0], tsx, tsx, 50, dm.h * S); tsx = f[0]; w = gmDims(F.title, it[0], tsx, tsx).w; }
-              if (it[1] === 'strumbar' || it[1] === 'start') tx += 50 * S;
-              max = Math.max(max, tx + w + 10 * S);
-            }
-            const n = list.length; if ((max + S * endW * 2) * n + gap * S * (n - 1) > 925) max = (925 - gap * S * (n - 1)) / n - S * endW * 2;
-            return n * max + gap * S * (n - 1) + 2 * S * endW;
+          function pfRound(x, y, w, h, r) { g2.beginPath(); g2.moveTo(x + r, y); g2.arcTo(x + w, y, x + w, y + h, r); g2.arcTo(x + w, y + h, x, y + h, r); g2.arcTo(x, y + h, x, y, r); g2.arcTo(x, y, x + w, y, r); g2.closePath(); }
+          function pfFlags() { window.__uf = false; window.__pf = true; }
+          function pfPill(it, x, y, w, h) {
+            const F = skin.menu.f, d = view.dpr, back = it[1] === 'red', sx = 0.44;
+            g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+            pfRound(x, y, w, h, h / 2); g2.fillStyle = 'rgba(24,18,14,0.88)'; g2.fill();
+            g2.lineWidth = 1.5; g2.strokeStyle = back ? 'rgba(214,96,80,0.95)' : 'rgba(236,214,170,0.45)'; g2.stroke();
+            const ch = String.fromCharCode(0xE000 + GM_BUTTON[it[1]]), dm = gmDims(F.title, it[0], sx, sx);
+            const gw = F.buttons ? gmDims(F.buttons, ch, 0.48, 0.48).w : 0, total = gw + 8 + dm.w, k = Math.min(1.1, (w - 20) / total), th = F.title.size * sx;
+            g2.setTransform(d * k, 0, 0, d * k, d * (x + w / 2), d * (y + h / 2));
+            if (F.buttons) gmText(F.buttons, ch, -total / 2, -th / 2 + 0.5, { sx: 0.48, sy: 0.48, raw: true });
+            gmText(F.title, it[0], -total / 2 + gw + 8, -th / 2 + 5, { sx: sx, sy: sx, rgba: [245, 232, 205, 255] });
           }
           function pfPillsDraw() {
-            const a = PF.pills; PF.pills = null; if (!a || !a[0] || !a[0].length || !skin || !skin.menu || !skin.menu.f.title) return;
-            const list = a[0], W = view.W, H = view.H, d = view.dpr, base = 0.8, maxW = W - 16, rows = [];
-            if (pfPillW(list, a[3]) * base <= maxW || list.length < 4) rows.push(list); else { const h = Math.ceil(list.length / 2); rows.push(list.slice(0, h), list.slice(h)); }
-            const rects = []; window.__pillRects = rects; window.__pillAt = performance.now(); let bottom = H - Math.max(pfSafe().b, 6) - 8;
-            for (let r = rows.length - 1; r >= 0; r--) {
-              const w = pfPillW(rows[r], a[3]), sp = Math.min(base, maxW / Math.max(1, w)), top = bottom - 40 * sp; rects.push({ x0: W / 2 - w * sp / 2, x1: W / 2 + w * sp / 2, y0: top - 6, y1: top + 40 * sp + 6 });
-              g2.save(); g2.setTransform(d * sp, 0, 0, d * sp, d * (W / 2 - 640 * sp), d * (top - 647 * sp)); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
-              try { pfOrigPills(rows[r], a[1], a[2], a[3]); } finally { g2.restore(); }
-              bottom = top - 6;
-            }
+            const a = PF.pills; PF.pills = null; window.__backRect = null; window.__pillAt = performance.now();
+            if (!a || !a[0] || !a[0].length || !skin || !skin.menu || !skin.menu.f.title) return;
+            const W = view.W, H = view.H, d = view.dpr, h = 46, gap = 10, rank = { red: 0, strumbar: 1, green: 2 };
+            const main = a[0].filter(i => i[1] in rank).sort((p, q) => rank[p[1]] - rank[q[1]]), extra = a[0].filter(i => !(i[1] in rank));
+            const rows = [extra, main].filter(r => r.length), bottom = H - Math.max(pfSafe().b, 8) - 6, top = bottom - rows.length * h - (rows.length - 1) * gap;
+            g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+            const fade = g2.createLinearGradient(0, top - 28, 0, H); fade.addColorStop(0, 'rgba(10,7,5,0)'); fade.addColorStop(0.35, 'rgba(10,7,5,0.82)'); fade.addColorStop(1, 'rgba(10,7,5,0.96)');
+            g2.fillStyle = fade; g2.fillRect(0, top - 28, W, H - top + 28);
+            const pw = Math.min(150, (W - gap * 4) / 3);
+            rows.forEach((r, n) => {
+              const y = top + n * (h + gap); let x = (W - r.length * pw - (r.length - 1) * gap) / 2;
+              for (const it of r) { pfPill(it, x, y, pw, h); if (it[1] === 'red') window.__backRect = { x0: x - 6, x1: x + pw + 6, y0: y - 8, y1: y + h + 8 }; x += pw + gap; }
+            });
+            g2.restore();
           }
           drawMain = function (perf) {
             if (!pfPortrait()) return pfDrawMain.apply(this, arguments);
@@ -476,7 +482,7 @@ jobs:
                 PF.pass = pass;
                 try { pfDrawMain.call(this, perf); } finally { PF.pass = null; g2.restore(); }
               }
-              pfPillsDraw();
+              pfPillsDraw(); pfFlags();
             } finally { PF.pass = null; PF.on = false; }
           }
           drawSetlistGH = function (perf) {
@@ -484,7 +490,7 @@ jobs:
             try {
               PF.on = true; PF.pills = null; PF.pass = 'list';
               try { pfDrawSetlistGH.call(this, perf); } finally { PF.pass = null; }
-              pfPillsDraw();
+              pfPillsDraw(); pfFlags();
             } catch (e) { PF.on = false; PF.pass = null; return pfDrawSetlistGH.apply(this, arguments); } finally { PF.on = false; }
           };
           // every other menu: two pages, the picture on top and the words underneath. Each entry is [top page, bottom page] as x, y, width, height on the game's 1280x720 stage
@@ -504,21 +510,27 @@ jobs:
             oname: [[240, 40, 420, 640], [550, 170, 610, 130]],
           };
           function pfTwo(self, fn, args, pages, over) { // over: a pop-up, drawn on top of whatever is already on the screen
-            const W = view.W, H = view.H, d = view.dpr, safe = pfSafe(), top = safe.t, end = H - Math.max(safe.b, 6) - 56, n = pages.length, seg = (end - top) / n;
+            const W = view.W, H = view.H, d = view.dpr, safe = pfSafe(), top = safe.t + 8, end = H - Math.max(safe.b, 8) - 74, n = pages.length, gap = 12, seg = (end - top - gap * (n - 1)) / n;
             PF.on = true; PF.pills = null;
             try {
-              if (!over) { g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over'; g2.fillStyle = '#000'; g2.fillRect(0, 0, W, H); g2.restore(); }
-              for (let i = 0; i < n; i++) { // the bottom page is drawn last, so its touch areas are the ones that count
-                const c = pages[i], y0 = i ? top + i * seg : 0, y1 = i === n - 1 ? H : top + (i + 1) * seg, sc = Math.min(W / c[2], seg / c[3]);
-                const ox = W / 2 - (c[0] + c[2] / 2) * sc, oy = top + (i + 0.5) * seg - (c[1] + c[3] / 2) * sc;
-                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.beginPath(); g2.rect(0, y0, W, y1 - y0); g2.clip();
-                PF.pass = 'two'; PF.two = { sc, ox, oy, vb: { l: -ox / sc, r: (W - ox) / sc, t: (y0 - oy) / sc, b: (y1 - oy) / sc } };
-                try { fn.apply(self, args); } finally { PF.pass = null; g2.restore(); }
+              if (!over) {
+                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); g2.globalAlpha = 1; g2.globalCompositeOperation = 'source-over';
+                const bg = g2.createRadialGradient(W / 2, H * 0.45, 0, W / 2, H * 0.45, H * 0.65); bg.addColorStop(0, '#3a2a1f'); bg.addColorStop(1, '#0d0906');
+                g2.fillStyle = bg; g2.fillRect(0, 0, W, H); g2.restore();
               }
-              pfPillsDraw();
+              // cards are sized first so the stack sits centred with no big holes between them
+              const sizes = pages.map(c => { const sc = Math.min((W - 16) / c[2], seg / c[3]); return { sc, w: c[2] * sc, h: c[3] * sc }; });
+              let y = top + Math.max(0, (end - top - sizes.reduce((t, z) => t + z.h, 0) - gap * (n - 1)) / 2);
+              for (let i = 0; i < n; i++) { // the bottom page is drawn last, so its touch areas are the ones that count
+                const c = pages[i], z = sizes[i], sc = z.sc, x = (W - z.w) / 2, ox = x - c[0] * sc, oy = y - c[1] * sc;
+                g2.save(); g2.setTransform(d, 0, 0, d, 0, 0); if (over) { g2.beginPath(); g2.rect(0, 0, W, H); } else pfRound(x, y, z.w, z.h, 14); g2.clip();
+                PF.pass = 'two'; PF.two = { sc, ox, oy, vb: { l: -ox / sc, r: (W - ox) / sc, t: -oy / sc, b: (H - oy) / sc } };
+                try { fn.apply(self, args); } finally { PF.pass = null; g2.restore(); }
+                y += z.h + gap;
+              }
+              pfPillsDraw(); pfFlags();
             } finally { PF.pass = null; PF.on = false; }
           }
-          for (const k in PF_PAGES) { const p = PF_PAGES[k]; if (p.length === 2) { const x0 = Math.min(p[0][0], p[1][0]), y0 = Math.min(p[0][1], p[1][1]), x1 = Math.max(p[0][0] + p[0][2], p[1][0] + p[1][2]), y1 = Math.max(p[0][1] + p[0][3], p[1][1] + p[1][3]); p.splice(0, 2, [x0, y0, x1 - x0, y1 - y0]); } } // one page per screen: the picture and the words together, shown once
           const PF_POPUP = [[340, 70, 600, 560]]; // the pause menu's frame, used by pause and every warning
           function pfWrap(fn, getPages, over) {
             return function () {
@@ -573,97 +585,83 @@ jobs:
           python3 patch_portrait.py site/index.html | tee patch_portrait.log
           { echo; echo "## Portrait menus"; echo; sed 's/^/- /' patch_portrait.log; } >> "$GITHUB_STEP_SUMMARY" || true
 
-      - name: Back button on the bottom bar and portrait loading screens
+      - name: Back button and portrait loading screens
         run: |
           set -euo pipefail
           cd work
-          test -f site/index.html
           cat > patch_backtap.py <<'__END_PATCH_BACKTAP__'
           import sys
-          path = sys.argv[1]
-          s = open(path, encoding='utf-8').read()
-          ANCHOR = "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);"
-          NEEDS = ['function gmPills(', 'function sfPicRows(', 'function sfPaint(', 'function sfShrink(', 'function sfSmooth(']
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          A = "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);"
           BLOCK = r"""
           (function () { try {
-            // ---- 1. Tap the bottom bar (green A / red B) to go back -------------------------------------
-            const BK = { down: null, lastDown: -1000, hold: 0 };
+            const BK = { down: null, last: -1000, hold: 0 };
             const prevPills = gmPills;
             gmPills = function () { window.__pillSeen = performance.now(); return prevPills.apply(this, arguments); };
-            function bkSkey() { try { return String(typeof mode !== 'undefined' ? mode : '') + '|' + String(UI && UI.screen); } catch (e) { return ''; } }
-            function bkZone() {
+            const key = () => { try { return mode + '|' + UI.screen; } catch (e) { return ''; } };
+            function zone() {
               const now = performance.now(), W = view.W, H = view.H;
-              if (now - (window.__pillAt || 0) < 500 && window.__pillRects && window.__pillRects.length && H > W * 1.05) {
-                let y0 = H; for (const r of window.__pillRects) y0 = Math.min(y0, r.y0);
-                return { x0: W * 0.2, x1: W * 0.8, y0: y0 - 6, y1: H }; // portrait: the strip where the pills are drawn
-              }
-              if (now - (window.__pillSeen || 0) < 500) return { x0: W * 0.28, x1: W * 0.72, y0: H * 0.88, y1: H }; // landscape: the bottom middle
+              if (H > W * 1.05 && now - (window.__pillAt || 0) < 500) return window.__backRect || null; // portrait: only the BACK button
+              if (now - (window.__pillSeen || 0) < 500) return { x0: W * 0.28, x1: W * 0.72, y0: H * 0.88, y1: H };
               return null;
             }
-            function bkPoint(e) {
-              const t = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]) || e, r = cv.getBoundingClientRect();
-              return { x: t.clientX - r.left, y: t.clientY - r.top };
-            }
-            function bkKey(key, code, kc) {
+            function press(k, kc) {
               for (const type of ['keydown', 'keyup']) {
-                const ev = new KeyboardEvent(type, { key: key, code: code, bubbles: true, cancelable: true });
-                try { Object.defineProperty(ev, 'keyCode', { get: function () { return kc; } }); Object.defineProperty(ev, 'which', { get: function () { return kc; } }); } catch (e) {}
+                const ev = new KeyboardEvent(type, { key: k, code: k, bubbles: true, cancelable: true });
+                try { Object.defineProperty(ev, 'keyCode', { get: () => kc }); Object.defineProperty(ev, 'which', { get: () => kc }); } catch (e) {}
                 cv.dispatchEvent(ev);
               }
             }
-            function bkBack() { // Escape first; if the screen is still the same a moment later, Backspace
-              const k0 = bkSkey();
-              bkKey('Escape', 'Escape', 27);
-              setTimeout(function () { if (bkSkey() === k0) bkKey('Backspace', 'Backspace', 8); }, 250);
+            function down(e) {
+              const b = view.H > view.W * 1.05 && zone(); // a tap on BACK must not also reach a menu item behind it
+              if (b) { const q = (e.changedTouches && e.changedTouches[0]) || e, c = cv.getBoundingClientRect(), px = q.clientX - c.left, py = q.clientY - c.top; if (px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1) e.stopPropagation(); }
+              const now = performance.now(); if (now - BK.last < 400) return; BK.last = now; BK.down = null; clearTimeout(BK.hold);
+              const z = zone(); if (!z) return;
+              const t = (e.changedTouches && e.changedTouches[0]) || e, r = cv.getBoundingClientRect(), x = t.clientX - r.left, y = t.clientY - r.top;
+              if (x < z.x0 || x > z.x1 || y < z.y0 || y > z.y1) return;
+              BK.down = { key: key(), t: now };
+              BK.hold = setTimeout(() => { if (BK.down) { BK.down = null; location.reload(); } }, 1600); // hold 1.6 s: back to the start
             }
-            function bkDown(e) {
-              const now = performance.now(); if (now - BK.lastDown < 400) return; BK.lastDown = now;
-              BK.down = null; clearTimeout(BK.hold);
-              const z = bkZone(); if (!z) return; const p = bkPoint(e);
-              if (p.x < z.x0 || p.x > z.x1 || p.y < z.y0 || p.y > z.y1) return;
-              BK.down = { key: bkSkey(), t: now };
-              BK.hold = setTimeout(function () { if (BK.down) { BK.down = null; location.reload(); } }, 1600); // hold the bar for 1.6 s: back to the start
-            }
-            function bkUp() {
+            function up() {
               if (!BK.down) return; clearTimeout(BK.hold);
               const d = BK.down; BK.down = null; if (performance.now() - d.t > 1200) return;
-              setTimeout(function () { if (bkSkey() === d.key) bkBack(); }, 200); // only when the game itself did not already act on the tap
+              setTimeout(() => { // only when the game did not already act on the tap
+                if (key() !== d.key) return; press('Escape', 27);
+                setTimeout(() => { if (key() === d.key) press('Backspace', 8); }, 250);
+              }, 200);
             }
             const opt = { capture: true, passive: true };
-            ['pointerdown', 'touchstart', 'mousedown'].forEach(function (n) { window.addEventListener(n, bkDown, opt); });
-            ['pointerup', 'touchend', 'mouseup'].forEach(function (n) { window.addEventListener(n, bkUp, opt); });
-            window.__bkTest = { zone: bkZone, back: bkBack };
+            ['pointerdown', 'touchstart', 'mousedown'].forEach(n => window.addEventListener(n, down, opt));
+            ['pointerup', 'touchend', 'mouseup'].forEach(n => window.addEventListener(n, up, opt));
 
-            // ---- 2. Loading screens in portrait: soft wash instead of black bars -------------------------
+            // loading screens only: soft wash instead of black bars. Never over menus that draw their own portrait layout
             const GF = { at: 0, k: '', pic: null };
             function genFill() {
               const W = cv.width, H = cv.height; if (H < W * 1.05) return;
               const now = performance.now(), k = W + 'x' + H;
               if (now - GF.at > 120 || GF.k !== k) {
                 GF.at = now; GF.k = k; GF.pic = sfPicRows(g2, H, 0, H);
-                if (GF.pic && (GF.pic[0] < H * 0.04 || GF.pic[1] > H * 0.96)) GF.pic = null; // the picture reaches the edges: nothing to fill
+                if (GF.pic && (GF.pic[0] < H * 0.04 || GF.pic[1] > H * 0.96)) GF.pic = null;
                 if (GF.pic) { sfShrink(cv, 0, GF.pic[0], W, GF.pic[1] - GF.pic[0], SF.sm); sfSmooth(); }
               }
               if (GF.pic) sfPaint(g2, W, H, GF.pic[0], GF.pic[1]);
             }
-            const bkFrame = frame;
+            const prevFrame = frame;
             frame = function (perf) {
-              const r = bkFrame.apply(this, arguments);
-              try { if (!window.__uf) genFill(); } catch (e) {}
+              const r = prevFrame.apply(this, arguments);
+              try { if (!window.__uf && !window.__pf) genFill(); } catch (e) {}
               return r;
             };
-          } catch (e) { console.log('back tap off: ' + e); } })();
+          } catch (e) { console.log('back button off: ' + e); } })();
           """
-          missing = [n for n in NEEDS if s.count(n) != 1]
-          if s.count(ANCHOR) != 1 or missing:
-              print('WARNING: back tap not added (anchor found %d, missing %s)' % (s.count(ANCHOR), missing))
+          if s.count(A) != 1:
+              print('WARNING: back button not added')
           else:
-              s = s.replace(ANCHOR, BLOCK + ANCHOR)
-              open(path, 'w', encoding='utf-8').write(s)
-              print('patched: bottom bar back tap and portrait loading fill')
+              open(p, 'w', encoding='utf-8').write(s.replace(A, BLOCK + A))
+              print('patched: back button and loading screens')
           __END_PATCH_BACKTAP__
-          python3 patch_backtap.py site/index.html | tee patch_backtap.log
-          { echo; echo "## Back button and loading screens"; echo; sed 's/^/- /' patch_backtap.log; } >> "$GITHUB_STEP_SUMMARY" || true
+          python3 patch_backtap.py site/index.html
 
       - name: Write the iPhone app
         run: |
