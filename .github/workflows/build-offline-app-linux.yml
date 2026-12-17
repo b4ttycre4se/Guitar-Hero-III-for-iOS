@@ -748,7 +748,7 @@ jobs:
             b.innerHTML = '<span style="font-size:22px;line-height:1">&#9733;</span><span>STAR<br>POWER</span>';
             const st = document.createElement('style'); // low on the left, level with the fret buttons: landscape and portrait
             st.textContent = '#ios-star-power{left:calc(env(safe-area-inset-left,0px) + 16px);bottom:calc(env(safe-area-inset-bottom,0px) + 14%)}' +
-              '@media (max-aspect-ratio: 1/1){#ios-star-power{left:calc(env(safe-area-inset-left,0px) + 12px);bottom:calc(env(safe-area-inset-bottom,0px) + 22%)}}';
+              '@media (max-aspect-ratio: 1/1){#ios-star-power{left:calc(env(safe-area-inset-left,0px) + 12px);bottom:calc(env(safe-area-inset-bottom,0px) + 19%)}}';
             (document.head || document.documentElement).appendChild(st);
             (document.body || document.documentElement).appendChild(b);
             window.__starBtn = b;
