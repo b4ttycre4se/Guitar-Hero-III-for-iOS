@@ -27,15 +27,27 @@ An unofficial iPhone and iPad port of **Guitar Hero III: Legends of Rock** (PC, 
 
 The app is about 1.7 MB. No game files are included. You supply the `DATA` folder from your own copy.
 
+## What's new in 1.0.1
+
+- **Star Power button:** a round STAR POWER button now appears at the bottom left while a song is playing.
+- **Two-finger chords:** the second finger of a chord is no longer counted as an extra strum.
+- **Song previews:** previews now play for every song as you scroll the set list, not only the first one.
+- **Default venue:** the venue now defaults to matching the song instead of none. This is applied once, and you can still change it in Options.
+- **Clearer setup screen:** it now asks for the folder that contains `DATA` and says that `GH3.exe` is not needed.
+- **Portrait loading screen:** the LOADING word is no longer cut in half.
+- **Portrait main menu:** a soft shadow now covers the join between the two pages, and the web version's build stamp is hidden.
+- **Multi-touch:** the app now explicitly allows several fingers at once on the game view.
+
 ## Features
 
 - **Native iOS app** built with Theos. A `WKWebView` runs the game full screen with no browser interface.
 - **On-device server:** a small C server bound to `127.0.0.1:8777` serves the game page and streams your game files from disk, with range request support for audio and large files.
-- **Game folder picker:** choose the folder containing `GH3.exe` and `DATA` once with the native Files picker. It is remembered between launches.
+- **Game folder picker:** choose the folder that contains `DATA` once with the native Files picker (in your game files it sits next to `GH3.exe`, which is not needed). It is remembered between launches.
 - **Portrait menus:** the menus are laid out for a tall screen instead of a small letterboxed landscape picture.
   - **Main menu:** the artwork page sits above the menu page, each at full screen width.
   - **Set list:** the paper is scaled to the screen width, so song names are large and readable.
   - **Other menus** (difficulty, options, training and practice, multiplayer, online, end-of-song screens): each is split into pages stacked top and bottom, drawn as torn-paper cards on the game's own poster wall. Pop-ups such as the pause menu and warnings are centred.
   - **Loading screen:** artwork, tip, LOADING word and progress bar stacked for a tall screen.
   - In landscape, the unused side areas are filled with a mirrored extension of the picture instead of black bars.
+- **Touch controls:** tap a lane to fret and strum it, use two or more fingers for chords, and tap the **STAR POWER** button to deploy Star Power.
 - **Tappable helper buttons:** Select, Back, Up/Down, Bonus and Downloads are drawn along the bottom.
