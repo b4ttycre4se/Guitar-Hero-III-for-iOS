@@ -1,4 +1,4 @@
-| **Project status:** Guitar Hero III for iOS has been developed and only tested on an iPhone 14 Pro Max; other devices have not been tested yet. |
+| **Project status:** Guitar Hero III for iOS has been developed and only tested on an iPhone 14 Pro Max; all devices have not been verified yet. |
 |:--|
 
 <div align="center">
