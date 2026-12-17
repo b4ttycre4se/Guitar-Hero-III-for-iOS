@@ -840,7 +840,7 @@ jobs:
           cat > app/control <<'__END_CONTROL__'
           Package: com.personal.offlineapp
           Name: OfflineApp
-          Version: 1.0
+          Version: 1.0.1
           Architecture: iphoneos-arm
           Description: Offline web app wrapper
           Maintainer: me
@@ -1887,8 +1887,8 @@ jobs:
             <key>CFBundleName</key><string>__NAME__</string>
             <key>CFBundleDisplayName</key><string>__NAME__</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>1.0</string>
-            <key>CFBundleVersion</key><string>1</string>
+            <key>CFBundleShortVersionString</key><string>1.0.1</string>
+            <key>CFBundleVersion</key><string>2</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>LSRequiresIPhoneOS</key><true/>
             <key>MinimumOSVersion</key><string>14.0</string>
