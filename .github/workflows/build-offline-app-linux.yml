@@ -671,6 +671,90 @@ jobs:
           __END_PATCH_BACKTAP__
           python3 patch_backtap.py site/index.html
 
+      - name: Star Power button (touch)
+        run: |
+          set -euo pipefail
+          cd work
+          cat > patch_star.py <<'__END_PATCH_STAR__'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          A = "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);"
+          BLOCK = r"""
+          (function () { try {
+            // A STAR POWER button for touch screens, drawn over the game only while a song is playing.
+            // It presses the Space bar for the game (Space is Star Power on the PC version), so it works
+            // with whatever the game already does for Space. If the game has no Star Power, it does nothing.
+            if (window.__starBtn) return;
+            const b = document.createElement('div');
+            b.id = 'ios-star-power';
+            b.textContent = 'STAR POWER';
+            b.style.cssText = 'position:fixed;z-index:2147483000;display:none;box-sizing:border-box;' +
+              'left:calc(env(safe-area-inset-left,0px) + 10px);top:calc(env(safe-area-inset-top,0px) + 10px);' +
+              'min-width:128px;height:44px;padding:0 18px;border-radius:22px;align-items:center;justify-content:center;' +
+              'font:700 14px -apple-system,Helvetica,sans-serif;letter-spacing:0.5px;color:rgb(245,232,205);' +
+              'background:rgba(24,18,14,0.88);border:1.5px solid rgba(236,214,170,0.45);' +
+              '-webkit-user-select:none;user-select:none;touch-action:none;-webkit-tap-highlight-color:transparent;';
+            (document.body || document.documentElement).appendChild(b);
+            window.__starBtn = b;
+            function key(type) {
+              try {
+                const e = new KeyboardEvent(type, { key: ' ', code: 'Space', bubbles: true, cancelable: true });
+                Object.defineProperty(e, 'keyCode', { get: function () { return 32; } });
+                Object.defineProperty(e, 'which', { get: function () { return 32; } });
+                (cv || document.body || document.documentElement).dispatchEvent(e);
+              } catch (err) {}
+            }
+            let held = false;
+            function press(e) {
+              e.preventDefault(); e.stopPropagation(); // the tap belongs to the button, not to the note lanes
+              if (held) return; held = true;
+              b.style.background = 'rgba(120,96,40,0.95)'; b.style.borderColor = 'rgba(255,226,140,0.95)';
+              key('keydown');
+            }
+            function release(e) {
+              if (e) { e.preventDefault(); e.stopPropagation(); }
+              if (!held) return; held = false;
+              b.style.background = 'rgba(24,18,14,0.88)'; b.style.borderColor = 'rgba(236,214,170,0.45)';
+              key('keyup');
+            }
+            ['pointerdown', 'touchstart', 'mousedown'].forEach(function (n) { b.addEventListener(n, press, { passive: false }); });
+            ['pointerup', 'pointercancel', 'touchend', 'touchcancel', 'mouseup'].forEach(function (n) { b.addEventListener(n, release, { passive: false }); });
+            setInterval(function () {
+              try { b.style.display = (mode === 'playing') ? 'flex' : 'none'; } catch (err) { b.style.display = 'none'; }
+            }, 200);
+          } catch (e) { console.log('star power button off: ' + e); } })();
+          """
+          if s.count(A) != 1:
+              print('WARNING: star power button not added')
+          else:
+              open(p, 'w', encoding='utf-8').write(s.replace(A, BLOCK + A))
+              print('patched: star power button')
+          __END_PATCH_STAR__
+          python3 patch_star.py site/index.html
+
+      - name: Save the game's touch, preview and downloads code for inspection
+        if: always()
+        continue-on-error: true
+        run: |
+          cd work
+          mkdir -p code-excerpts
+          cp site/index.html code-excerpts/index.html || true
+          for pat in 'touchstart' 'pointerdown' 'touches' 'changedTouches' 'strum' 'preview' 'previewAudio' 'downloads' 'bonus' 'files.json' 'decodeAudioData' 'new Audio' 'createBufferSource' 'starPower' 'star power' 'Star Power' 'deploy' 'keydown' 'Space' 'tilt' 'devicemotion'; do
+            echo "=== $pat ===" >> code-excerpts/matches.txt
+            grep -n -o -E ".{0,160}$pat.{0,160}" site/index.html | head -40 >> code-excerpts/matches.txt || true
+          done
+          ls -la code-excerpts >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: game-code-excerpts
+          path: work/code-excerpts
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Write the iPhone app
         run: |
           set -euo pipefail
@@ -866,6 +950,7 @@ jobs:
               self.web.navigationDelegate = self;
               self.web.UIDelegate = self;
               self.web.allowsLinkPreview = NO;
+              self.web.multipleTouchEnabled = YES;
               self.web.opaque = NO;
               self.web.backgroundColor = [UIColor blackColor];
               self.web.scrollView.backgroundColor = [UIColor blackColor];
@@ -904,7 +989,7 @@ jobs:
               BOOL isDir = NO;
               if (![fm fileExistsAtPath:[url.path stringByAppendingPathComponent:@"DATA"] isDirectory:&isDir] || !isDir) {
                   [url stopAccessingSecurityScopedResource];
-                  if (problem) *problem = @"That folder has no DATA folder inside. Choose the Guitar Hero III folder that holds GH3.exe and DATA.";
+                  if (problem) *problem = @"That folder has no DATA folder inside. Choose the folder that contains the DATA folder (the one that sits next to GH3.exe in your game files).";
                   return NO;
               }
               NSArray<NSString *> *subs = [fm subpathsOfDirectoryAtPath:url.path error:nil];
@@ -970,7 +1055,7 @@ jobs:
                   title.textColor = [UIColor colorWithRed:0.93 green:0.82 blue:0.55 alpha:1];
                   title.textAlignment = NSTextAlignmentCenter;
                   UILabel *body = [[UILabel alloc] init];
-                  body.text = @"To play, choose your own copy of Guitar Hero III (PC, USA).\n\nPick the folder that holds GH3.exe and the DATA folder. The game files stay on your device and are not included in this app.";
+                  body.text = @"To play, you need your own copy of Guitar Hero III (PC, USA).\n\nChoose the folder that contains the DATA folder (in your game files it sits right next to GH3.exe). Only the DATA folder is needed; GH3.exe is not used. The game files stay on your device and are not included in this app.";
                   body.numberOfLines = 0;
                   body.font = [UIFont systemFontOfSize:16];
                   body.textColor = [UIColor colorWithWhite:0.85 alpha:1];
@@ -1031,8 +1116,15 @@ jobs:
               for (UIView *sub in view.subviews) [self killExtraGestures:sub];
           }
 
+          // Lets every WebKit view accept several fingers at once (needed for two-note chords).
+          - (void)enableMultiTouch:(UIView *)view {
+              view.multipleTouchEnabled = YES;
+              view.exclusiveTouch = NO;
+              for (UIView *sub in view.subviews) [self enableMultiTouch:sub];
+          }
+
           - (void)gestureTick {
-              if (self.web) [self killExtraGestures:self.web];
+              if (self.web) { [self killExtraGestures:self.web]; [self enableMultiTouch:self.web]; }
           }
 
           // The game fills the whole screen, in landscape and in portrait (no black bars).
@@ -1063,6 +1155,7 @@ jobs:
 
           - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
               [self killExtraGestures:webView];
+              [self enableMultiTouch:webView];
           }
 
           - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
