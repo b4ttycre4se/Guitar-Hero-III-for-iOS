@@ -1,4 +1,4 @@
-name: Build offline web app IPA (Linux)
+name: Build offline web app IPA (Linux, song browser)
 
 # Copies a website INTO an iPhone app, so it runs with no internet.
 # Runs on a Linux runner (ubuntu-latest + Theos), so it does not wait for a Mac.
@@ -794,6 +794,609 @@ jobs:
                   raise SystemExit('::error::%s found %d times, expected 1' % (name, s.count(mark)))
           print('checked: star button, menu buttons, chord fix')
           __END_CHECK__
+
+      - name: Song browser and loader (Downloaded Songs)
+        run: |
+          set -euo pipefail
+          cd work
+          cat > sng.js <<'__END_SNG_JS__'
+          /*OHW-SNG-START*/
+          (function (root) {
+            'use strict';
+            // .sng container, MIDI and .chart readers, and the converter to the game's own song data shape.
+            function u32(d, p) { return d.getUint32(p, true); }
+            function u64(d, p) { return d.getUint32(p, true) + d.getUint32(p + 4, true) * 4294967296; }
+            function str(u8, a, b) { var s = ''; for (var i = a; i < b; i++) s += String.fromCharCode(u8[i]); return s; }
+            function utf8(u8) { try { return new TextDecoder('utf-8').decode(u8); } catch (e) { return str(u8, 0, u8.length); } }
+
+            // ---------- .sng container ----------
+            function parseSng(buf) {
+              var u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+              if (u8.length < 40 || str(u8, 0, 6) !== 'SNGPKG') throw new Error('not an .sng file');
+              var d = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), p = 10, mask = u8.slice(p, p + 16); p += 16;
+              var mdLen = u64(d, p); p += 8; var mdEnd = p + mdLen, n = u64(d, p), meta = {}; p += 8;
+              for (var i = 0; i < n && p + 4 <= mdEnd; i++) {
+                var kl = u32(d, p); p += 4; var k = utf8(u8.subarray(p, p + kl)); p += kl;
+                var vl = u32(d, p); p += 4; meta[k] = utf8(u8.subarray(p, p + vl)); p += vl;
+              }
+              p = mdEnd; var fmLen = u64(d, p); p += 8; var fmEnd = p + fmLen, fc = u64(d, p), files = {}, names = []; p += 8;
+              for (i = 0; i < fc && p < fmEnd; i++) {
+                var nl = u8[p]; p++; var name = utf8(u8.subarray(p, p + nl)); p += nl;
+                var len = u64(d, p); p += 8; var idx = u64(d, p); p += 8;
+                if (idx + len > u8.length) throw new Error('the song file is cut short');
+                files[name.toLowerCase()] = { len: len, idx: idx }; names.push(name);
+              }
+              function get(name) {
+                var f = files[String(name).toLowerCase()]; if (!f) return null;
+                var out = new Uint8Array(f.len), src = u8.subarray(f.idx, f.idx + f.len);
+                for (var j = 0; j < f.len; j++) out[j] = src[j] ^ mask[j & 15] ^ (j & 255);
+                return out;
+              }
+              return { meta: meta, names: names, get: get, has: function (n) { return !!files[String(n).toLowerCase()]; } };
+            }
+
+            // ---------- MIDI ----------
+            function parseMidi(u8) {
+              var d = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+              if (str(u8, 0, 4) !== 'MThd') throw new Error('not a MIDI file');
+              var hl = d.getUint32(4), nt = d.getUint16(10), div = d.getUint16(12), p = 8 + hl, tracks = [], tempos = [], sigs = [];
+              if (div & 0x8000 || !div) throw new Error('unsupported MIDI timing');
+              function vlq(st) { var v = 0, b, g = 0; do { b = u8[st.p++]; v = (v * 128) + (b & 127); } while ((b & 128) && st.p < u8.length && ++g < 5); return v; }
+              for (var t = 0; t < nt && p + 8 <= u8.length; t++) {
+                var id = str(u8, p, p + 4), sz = d.getUint32(p + 4); p += 8; var end = Math.min(p + sz, u8.length);
+                if (id !== 'MTrk') { p = end; continue; }
+                var st = { p: p }, tick = 0, status = 0, tr = { name: '', notes: [], texts: [], end: 0 }, open = {};
+                while (st.p < end) {
+                  tick += vlq(st); var b = u8[st.p];
+                  if (b === 0xFF) {
+                    var ty = u8[st.p + 1]; st.p += 2; var len = vlq(st), data = u8.subarray(st.p, st.p + len); st.p += len;
+                    if (ty === 3 && !tr.name) tr.name = utf8(data).trim();
+                    else if (ty === 1 || ty === 5) tr.texts.push({ tick: tick, text: utf8(data) });
+                    else if (ty === 0x51 && len >= 3) tempos.push({ tick: tick, uspq: (data[0] << 16) | (data[1] << 8) | data[2] });
+                    else if (ty === 0x58 && len >= 2) sigs.push({ tick: tick, num: data[0] || 4, den: Math.pow(2, data[1]) || 4 });
+                    else if (ty === 0x2F) { tr.end = tick; break; }
+                  } else if (b === 0xF0 || b === 0xF7) { st.p++; var l2 = vlq(st); st.p += l2; }
+                  else {
+                    if (b & 0x80) { status = b; st.p++; }
+                    var kind = status & 0xF0;
+                    if (kind === 0x80 || kind === 0x90) {
+                      var pitch = u8[st.p], vel = u8[st.p + 1]; st.p += 2;
+                      if (kind === 0x90 && vel > 0) { if (open[pitch] !== undefined) tr.notes.push({ tick: open[pitch], end: tick, pitch: pitch }); open[pitch] = tick; }
+                      else if (open[pitch] !== undefined) { tr.notes.push({ tick: open[pitch], end: tick, pitch: pitch }); delete open[pitch]; }
+                    } else if (kind === 0xC0 || kind === 0xD0) st.p += 1; else st.p += 2;
+                  }
+                }
+                Object.keys(open).forEach(function (k) { tr.notes.push({ tick: open[k], end: tick, pitch: +k }); });
+                if (!tr.end) tr.end = tick; tracks.push(tr); p = end;
+              }
+              return { res: div, tracks: tracks, tempos: tempos, sigs: sigs };
+            }
+            var MID_BASE = { easy: 60, medium: 72, hard: 84, expert: 96 }, DIFFS = ['easy', 'medium', 'hard', 'expert'];
+            var MID_NAMES = { 'PART GUITAR': 'guitar', 'T1 GEMS': 'guitar', 'PART BASS': 'bass', 'PART RHYTHM': 'rhythm' };
+            function emptyPart() { var o = {}; DIFFS.forEach(function (d) { o[d] = { notes: [], force: [], star: [] }; }); return o; }
+            function windows(notes, pitch) { return notes.filter(function (n) { return n.pitch === pitch; }).map(function (n) { return [n.tick, Math.max(n.end, n.tick + 1)]; }); }
+            function sectionText(t) {
+              var m = /^\s*\[(?:section|prc)[ _](.+?)\]\s*$/i.exec(t); if (!m) return null;
+              return m[1].replace(/_/g, ' ').replace(/\b[a-z]/g, function (c) { return c.toUpperCase(); }).trim();
+            }
+            function midiModel(m) {
+              var model = { res: m.res, tempos: m.tempos, sigs: m.sigs, sections: [], parts: {} };
+              m.tracks.forEach(function (tr) {
+                var up = tr.name.toUpperCase();
+                if (up === 'EVENTS') { tr.texts.forEach(function (x) { var s = sectionText(x.text); if (s) model.sections.push({ tick: x.tick, text: s }); }); return; }
+                var inst = MID_NAMES[up]; if (!inst) return;
+                var part = model.parts[inst] || (model.parts[inst] = emptyPart());
+                var star = windows(tr.notes, 116);
+                DIFFS.forEach(function (df) {
+                  var base = MID_BASE[df], P = part[df];
+                  tr.notes.forEach(function (n) { var l = n.pitch - base; if (l >= 0 && l <= 4) P.notes.push({ tick: n.tick, end: n.end, lane: l }); });
+                  windows(tr.notes, base + 5).forEach(function (w) { P.force.push({ s: w[0], e: w[1], k: 'on' }); });
+                  windows(tr.notes, base + 6).forEach(function (w) { P.force.push({ s: w[0], e: w[1], k: 'off' }); });
+                  windows(tr.notes, 104).forEach(function (w) { P.force.push({ s: w[0], e: w[1], k: 'on' }); }); // tap notes play as hammer-ons
+                  P.star = star;
+                });
+              });
+              return model;
+            }
+
+            // ---------- .chart ----------
+            function chartModel(text) {
+              var secs = {}, cur = null, lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+              lines.forEach(function (ln) {
+                ln = ln.trim(); if (!ln || ln === '{' ) return;
+                var m = /^\[(.+)\]$/.exec(ln); if (m) { cur = secs[m[1]] = []; return; }
+                if (ln === '}') { cur = null; return; } if (cur) cur.push(ln);
+              });
+              var res = 192; (secs.Song || []).forEach(function (l) { var m = /^Resolution\s*=\s*(\d+)/i.exec(l); if (m) res = +m[1]; });
+              var model = { res: res, tempos: [], sigs: [], sections: [], parts: {} };
+              (secs.SyncTrack || []).forEach(function (l) {
+                var m = /^(\d+)\s*=\s*(B|TS)\s+(\d+)(?:\s+(\d+))?/.exec(l); if (!m) return;
+                if (m[2] === 'B') model.tempos.push({ tick: +m[1], uspq: Math.round(60e9 / Math.max(1, +m[3])) });
+                else model.sigs.push({ tick: +m[1], num: +m[3] || 4, den: Math.pow(2, m[4] !== undefined ? +m[4] : 2) });
+              });
+              (secs.Events || []).forEach(function (l) {
+                var m = /^(\d+)\s*=\s*E\s+"?(.*?)"?\s*$/.exec(l); if (!m) return;
+                var s = /^section\s+(.+)$/i.exec(m[2]); if (s) model.sections.push({ tick: +m[1], text: s[1].trim() });
+              });
+              var INST = { Single: 'guitar', DoubleBass: 'bass', DoubleRhythm: 'rhythm' };
+              Object.keys(secs).forEach(function (name) {
+                var m = /^(Easy|Medium|Hard|Expert)(Single|DoubleBass|DoubleRhythm)$/.exec(name); if (!m) return;
+                var df = m[1].toLowerCase(), inst = INST[m[2]], part = model.parts[inst] || (model.parts[inst] = emptyPart()), P = part[df];
+                secs[name].forEach(function (l) {
+                  var e = /^(\d+)\s*=\s*(N|S)\s+(\d+)(?:\s+(\d+))?/.exec(l); if (!e) return;
+                  var tick = +e[1], a = +e[3], len = +(e[4] || 0);
+                  if (e[2] === 'N') {
+                    if (a <= 4) P.notes.push({ tick: tick, end: tick + len, lane: a });
+                    else if (a === 5) P.force.push({ s: tick, e: tick + 1, k: 'flip' });
+                    else if (a === 6) P.force.push({ s: tick, e: tick + 1, k: 'on' });
+                  } else if (a === 2) P.star.push([tick, tick + Math.max(1, len)]);
+                });
+              });
+              return model;
+            }
+
+            // ---------- model -> the game's song data ----------
+            function buildData(model, name, delay) {
+              delay = delay || 0; var res = model.res;
+              var tempos = model.tempos.slice().sort(function (a, b) { return a.tick - b.tick; });
+              if (!tempos.length || tempos[0].tick > 0) tempos.unshift({ tick: 0, uspq: 500000 });
+              var segs = [], ms = 0; tempos.forEach(function (t, i) { if (i) { var q = tempos[i - 1]; ms += (t.tick - q.tick) * q.uspq / res / 1000; } segs.push({ tick: t.tick, ms: ms, uspq: t.uspq }); });
+              function toMs(tick) { var lo = 0, hi = segs.length - 1; while (lo < hi) { var mid = (lo + hi + 1) >> 1; if (segs[mid].tick <= tick) lo = mid; else hi = mid - 1; } var s = segs[lo]; return s.ms + (tick - s.tick) * s.uspq / res / 1000; }
+              var sigs = model.sigs.slice().sort(function (a, b) { return a.tick - b.tick; });
+              if (!sigs.length || sigs[0].tick > 0) sigs.unshift({ tick: 0, num: 4, den: 4 });
+              var parts = {}, lastTick = 0, summary = { parts: {} };
+              function addPart(id, src, isBass) {
+                var out = {}, info = {};
+                DIFFS.forEach(function (df) {
+                  var P = src[df], notes = P.notes.slice().sort(function (a, b) { return a.tick - b.tick || a.lane - b.lane; }); if (!notes.length) return;
+                  var groups = [], g = null;
+                  notes.forEach(function (n) { if (g && n.tick - g.tick <= 2) { g.mask |= 1 << n.lane; g.end = Math.max(g.end, n.end); } else { g = { tick: n.tick, end: n.end, mask: 1 << n.lane }; groups.push(g); } });
+                  var thr = Math.floor(res * 65 / 192) + 1, prev = null, raw = [], first = null;
+                  groups.forEach(function (gr) {
+                    var single = (gr.mask & (gr.mask - 1)) === 0, natural = false;
+                    if (prev && single && gr.tick - prev.tick <= thr) natural = (prev.mask & (prev.mask - 1)) === 0 ? gr.mask !== prev.mask : !(prev.mask & gr.mask);
+                    var want = natural;
+                    P.force.forEach(function (f) { if (gr.tick >= f.s && gr.tick < f.e) want = f.k === 'on' ? true : f.k === 'off' ? false : !natural; });
+                    if (!prev) want = false;
+                    var t0 = toMs(gr.tick);
+                    raw.push(Math.round(t0 + delay), Math.max(0, Math.round(toMs(gr.end) - t0)), gr.mask | (want ? 64 : 0));
+                    prev = gr; lastTick = Math.max(lastTick, gr.end);
+                  });
+                  var star = []; P.star.forEach(function (w) { var a = toMs(w[0]) + delay, b = toMs(w[1]) + delay, any = false; for (var i = 0; i < raw.length; i += 3) if (raw[i] >= a && raw[i] < b) { any = true; break; } if (any) star.push([Math.round(a), Math.round(b - a)]); });
+                  out[df] = { raw: raw, star: star, battle: [], count: raw.length / 3 }; info[df] = raw.length / 3;
+                });
+                if (Object.keys(out).length) { parts[id] = out; summary.parts[id] = { counts: info, bass: !!isBass }; }
+              }
+              if (model.parts.guitar) addPart('guitar', model.parts.guitar, false);
+              if (model.parts.bass) addPart('rhythm', model.parts.bass, true); else if (model.parts.rhythm) addPart('rhythm', model.parts.rhythm, false);
+              if (!Object.keys(parts).length) throw new Error('This chart has no guitar or bass part.');
+              // beat lines and time signatures
+              var endTick = Math.max(lastTick + res * 8, 1), fretbars = [], tsOut = [];
+              sigs.forEach(function (s, i) {
+                var next = i + 1 < sigs.length ? sigs[i + 1].tick : endTick + res * 4; tsOut.push([Math.round(toMs(s.tick) + delay), s.num, s.den]);
+                var step = Math.max(1, res * 4 / s.den);
+                for (var t = s.tick; t < next && fretbars.length < 60000; t += step) fretbars.push(Math.round((toMs(t) + delay) * 100) / 100);
+              });
+              var markers = model.sections.slice().sort(function (a, b) { return a.tick - b.tick; }).map(function (s) { return { t: Math.round(toMs(s.tick) + delay), key: undefined, text: s.text }; });
+              var data = { name: name, fretbars: fretbars, timesig: tsOut, markers: markers, parts: parts, faceoff: [null, null] };
+              return { data: data, summary: summary };
+            }
+
+            function buildFromSng(buf, name) {
+              var sng = parseSng(buf), meta = sng.meta, file = sng.has('notes.mid') ? 'notes.mid' : sng.has('notes.chart') ? 'notes.chart' : null;
+              if (!file) throw new Error('This song file has no notes.mid or notes.chart.');
+              var bytes = sng.get(file), model = file === 'notes.mid' ? midiModel(parseMidi(bytes)) : chartModel(utf8(bytes));
+              var delay = Number(meta.delay) || 0, built = buildData(model, name, delay);
+              return { meta: meta, data: built.data, summary: built.summary, sng: sng, preview: Number(meta.preview_start_time) };
+            }
+
+            // The game's own notes are read with its hammer-on rule, then a flag is set wherever the chart says otherwise.
+            function finalizeHopos(data, build, hmScale, shorten) {
+              Object.keys(data.parts).forEach(function (pid) { DIFFS.forEach(function (df) {
+                var src = data.parts[pid][df]; if (!src) return;
+                var raw = src.raw.slice(), want = [], i;
+                for (i = 2; i < raw.length; i += 3) { want.push((raw[i] & 64) !== 0); raw[i] = raw[i] & 31; }
+                var tmp = { fretbars: data.fretbars, timesig: data.timesig, parts: {} }; tmp.parts[pid] = {}; tmp.parts[pid][df] = { raw: raw, star: src.star };
+                var chart = build(tmp, pid, df, hmScale, shorten);
+                for (i = 0; i < want.length; i++) if (chart.notes[i] && chart.notes[i].hopo !== want[i]) raw[i * 3 + 2] |= 32;
+                src.raw = raw;
+              }); });
+              return data;
+            }
+
+            root.OHW_SNG = { parseSng: parseSng, parseMidi: parseMidi, midiModel: midiModel, chartModel: chartModel, buildData: buildData, buildFromSng: buildFromSng, finalizeHopos: finalizeHopos };
+          })(typeof window !== 'undefined' ? window : globalThis);
+          /*OHW-SNG-END*/
+          __END_SNG_JS__
+          cat > songbrowser.js <<'__END_SB_JS__'
+          /*OHW-SONGBROWSER-START*/
+          (function () { try {
+            // SONG BROWSER (phase 1): a BROWSE button on the Downloaded Songs tab opens a game-styled panel.
+            // Search a chart source, download a song into the phone (IndexedDB 'ohw-custom-songs'), delete it.
+            // A downloaded song is converted to the game's own chart data and listed under Downloaded Songs; its audio is decoded when it is played.
+            if (window.__songBrowser) return; window.__songBrowser = true;
+            var SNG = window.OHW_SNG; if (!SNG) throw new Error('the song reader is missing');
+            var DEF = { search: 'https://api.enchor.us/search', files: 'https://files.enchor.us/{md5}.sng',
+              body: '{"search":"$QUERY","page":$PAGE,"per_page":20}' };
+            var BODY2 = '{"search":"$QUERY","page":$PAGE,"per_page":20,"instrument":null,"difficulty":null,"drumType":null,"drumsReviewed":false,"sort":{"type":"updatedAt","direction":"desc"},"source":"website"}';
+            var KEY = 'ohw-song-source';
+            var cfg = { search: DEF.search, files: DEF.files, body: DEF.body };
+            try { var sv = JSON.parse(localStorage.getItem(KEY) || 'null'); if (sv) { cfg.search = sv.search || cfg.search; cfg.files = sv.files || cfg.files; cfg.body = sv.body || cfg.body; } } catch (e) {}
+            function saveCfg() { try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch (e) {} }
+
+            // ---------- storage ----------
+            // IndexedDB v2: meta (list entry), files (the .sng itself), charts (the converted notes).
+            var STORES = ['meta', 'files', 'charts'], dbp = null;
+            function openDb() {
+              if (dbp) return dbp;
+              dbp = new Promise(function (res, rej) {
+                var r = indexedDB.open('ohw-custom-songs', 2);
+                r.onupgradeneeded = function () { var d = r.result; STORES.forEach(function (n) { if (!d.objectStoreNames.contains(n)) d.createObjectStore(n, { keyPath: 'md5' }); }); };
+                r.onsuccess = function () { res(r.result); }; r.onerror = function () { dbp = null; rej(r.error); };
+              });
+              return dbp;
+            }
+            function tx(mode, fn) { return openDb().then(function (d) { return new Promise(function (res, rej) {
+              var t = d.transaction(STORES, mode), out = fn(t.objectStore('meta'), t.objectStore('files'), t.objectStore('charts'));
+              t.oncomplete = function () { res(out && out.result); }; t.onerror = t.onabort = function () { rej(t.error); };
+            }); }); }
+            function listSaved() { return tx('readonly', function (m) { return m.getAll(); }).then(function (a) { return a || []; }); }
+            function getFile(md5) { return tx('readonly', function (m, f) { return f.get(md5); }); }
+            function getChart(md5) { return tx('readonly', function (m, f, c) { return c.get(md5); }); }
+
+            // ---------- source ----------
+            var lastReq = 0;
+            function pause() { var d = Math.max(0, 700 - (Date.now() - lastReq)); return new Promise(function (r) { setTimeout(r, d); }); }
+            async function post(tpl, q, page) {
+              await pause(); lastReq = Date.now();
+              var body = tpl.split('$QUERY').join(JSON.stringify(q).slice(1, -1)).split('$PAGE').join(String(page));
+              var r = await fetch(cfg.search, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body });
+              var t = await r.text();
+              return { status: r.status, ok: r.ok, text: t, body: body, ctype: r.headers.get('content-type') || '' };
+            }
+            function parse(j) {
+              var arr = Array.isArray(j) ? j : (j && (j.data || j.results || j.songs || j.charts || j.items)) || null;
+              if (!arr && j && typeof j === 'object') { Object.keys(j).forEach(function (k) { if (!arr && Array.isArray(j[k])) arr = j[k]; }); }
+              return (arr || []).map(function (it) {
+                var ch = it.charter || it.charters || it.applicationUsername || '';
+                var up = Date.parse(it.uploadedAt || it.lastModified || it.modifiedTime || it.updatedAt || '') || 0;
+                return { md5: String(it.md5 || it.hash || it.chartMd5 || it.id || ''), name: String(it.name || it.title || '(untitled)'),
+                  artist: String(it.artist || ''), album: String(it.album || ''), year: String(it.year || ''), charter: String(ch), t: up };
+              }).filter(function (x) { return x.md5; });
+            }
+            async function search(q, page) {
+              var tries = [cfg.body]; if (cfg.body === DEF.body) tries.push(BODY2);
+              var res = null;
+              for (var i = 0; i < tries.length; i++) { res = await post(tries[i], q, page); if (res.ok) break; }
+              if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + res.text.slice(0, 160));
+              return parse(JSON.parse(res.text));
+            }
+            // ---------- converting ----------
+            var STEM = /^(.*)\.(ogg|opus|mp3|wav|m4a|flac)$/i;
+            function stemList(sng) {
+              var out = [];
+              sng.names.forEach(function (n) { var m = STEM.exec(n); if (m) out.push({ file: n, base: m[1].toLowerCase() }); });
+              return out;
+            }
+            function convert(buf, name) {
+              var b = SNG.buildFromSng(buf, name);
+              var stems = stemList(b.sng).filter(function (s) { return s.base !== 'preview'; });
+              if (!stems.length) throw new Error('This song file has no audio in it.');
+              var p = b.summary && b.summary.parts && b.summary.parts.rhythm;
+              return { data: b.data, summary: b.summary, bass: !!(p && p.bass), preview: b.preview, meta: b.meta };
+            }
+            async function fetchSong(it, say) {
+              var r = await fetch(cfg.files.split('{md5}').join(it.md5));
+              if (!r.ok) throw new Error('HTTP ' + r.status);
+              var buf = await r.arrayBuffer();
+              var head = new Uint8Array(buf.slice(0, 1))[0];
+              if (buf.byteLength < 16 || head === 60) throw new Error('not a song file (got ' + buf.byteLength + ' bytes)');
+              if (say) say('Reading the notes...');
+              var conv = convert(buf, it.name);
+              var meta = { md5: it.md5, name: it.name, artist: it.artist, album: it.album, year: it.year, charter: it.charter, size: buf.byteLength, added: Date.now(), bass: conv.bass, ready: true };
+              await tx('readwrite', function (m, f, c) { m.put(meta); f.put({ md5: it.md5, buf: buf }); c.put({ md5: it.md5, data: conv.data, preview: conv.preview }); });
+              try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* best effort */ }
+              return meta;
+            }
+            function removeSong(md5) { return tx('readwrite', function (m, f, c) { m.delete(md5); f.delete(md5); c.delete(md5); }); }
+
+            // ---------- style ----------
+            var st = document.createElement('style');
+            st.textContent =
+              '#ios-browse-btn{position:fixed;z-index:2147483000;display:none;top:calc(env(safe-area-inset-top,0px) + 10px);right:calc(env(safe-area-inset-right,0px) + 10px);' +
+              'padding:9px 14px;border-radius:18px;font:700 12px -apple-system,Helvetica,sans-serif;letter-spacing:.5px;color:rgb(245,232,205);background:rgba(24,18,14,.9);' +
+              'border:1.5px solid rgba(236,214,170,.55);-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}' +
+              '#sb-panel{position:fixed;inset:0;z-index:2147483200;display:none;flex-direction:column;box-sizing:border-box;color:rgb(245,232,205);background:rgba(24,18,14,.98);' +
+              'font:14px -apple-system,Helvetica,sans-serif;padding:calc(env(safe-area-inset-top,0px) + 10px) calc(env(safe-area-inset-right,0px) + 12px) calc(env(safe-area-inset-bottom,0px) + 10px) calc(env(safe-area-inset-left,0px) + 12px)}' +
+              '#sb-panel *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}' +
+              '#sb-panel .sb-row{display:flex;gap:8px;align-items:center;margin-bottom:8px}' +
+              '#sb-panel h1{flex:1;margin:0;font:800 18px -apple-system,Helvetica,sans-serif;letter-spacing:1.5px}' +
+              '#sb-panel button,#sb-panel select,#sb-panel input,#sb-panel textarea{font:700 12px -apple-system,Helvetica,sans-serif;color:rgb(245,232,205);background:rgba(60,46,34,.9);' +
+              'border:1.5px solid rgba(236,214,170,.45);border-radius:8px;padding:9px 11px;letter-spacing:.4px}' +
+              '#sb-panel input,#sb-panel textarea{flex:1;min-width:0;font-weight:500;font-size:16px;letter-spacing:0}' +
+              '#sb-panel textarea{font-size:12px;font-family:ui-monospace,Menlo,monospace;min-height:64px}' +
+              '#sb-panel button.on{background:rgba(120,96,40,.95);border-color:rgba(255,226,140,.95)}' +
+              '#sb-panel button:disabled{opacity:.5}' +
+              '#sb-list{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;border-top:1px solid rgba(236,214,170,.3)}' +
+              '.sb-item{display:flex;gap:10px;align-items:center;padding:9px 2px;border-bottom:1px solid rgba(236,214,170,.18)}' +
+              '.sb-item .t{flex:1;min-width:0}.sb-item .n{font-weight:800;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+              '.sb-item .a{font-size:12px;opacity:.8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+              '#sb-status{min-height:18px;font-size:12px;opacity:.85;margin:6px 0}' +
+              '#sb-src{display:none;border-top:1px solid rgba(236,214,170,.3);padding-top:8px;max-height:45%;overflow-y:auto}' +
+              '#sb-src label{display:block;font-size:11px;opacity:.8;margin:6px 0 3px}' +
+              '#sb-out{white-space:pre-wrap;word-break:break-all;font:11px ui-monospace,Menlo,monospace;opacity:.9;margin:8px 0 0}';
+            (document.head || document.documentElement).appendChild(st);
+
+            function el(tag, props, kids) { var e = document.createElement(tag); if (props) Object.keys(props).forEach(function (k) { e[k] = props[k]; });
+              (kids || []).forEach(function (c) { e.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); }); return e; }
+
+            // ---------- panel ----------
+            var tab = 'online', results = [], saved = {}, page = 1, busy = false, more = false;
+            var bb = el('div', { id: 'ios-browse-btn', textContent: 'BROWSE SONGS' });
+            var panel = el('div', { id: 'sb-panel' });
+            var bClose = el('button', { textContent: 'CLOSE' });
+            var tOn = el('button', { textContent: 'ONLINE' }), tDl = el('button', { textContent: 'DOWNLOADED' });
+            var inp = el('input', { type: 'search', placeholder: 'Search songs or artists', autocapitalize: 'off', autocorrect: 'off', spellcheck: false });
+            var bGo = el('button', { textContent: 'SEARCH' });
+            var sel = el('select'); sel.appendChild(el('option', { value: 'new', textContent: 'Newest first' })); sel.appendChild(el('option', { value: 'az', textContent: 'A to Z' }));
+            var bSrc = el('button', { textContent: 'SOURCE' });
+            var list = el('div', { id: 'sb-list' }), status = el('div', { id: 'sb-status' });
+            var src = el('div', { id: 'sb-src' });
+            var iSearch = el('input', { type: 'url', value: cfg.search }), iFiles = el('input', { type: 'url', value: cfg.files });
+            var iBody = el('textarea', { value: cfg.body });
+            var bSave = el('button', { textContent: 'SAVE SOURCE' }), bTest = el('button', { textContent: 'TEST SOURCE' }), bReset = el('button', { textContent: 'RESET' });
+            var out = el('pre', { id: 'sb-out' });
+            src.appendChild(el('label', { textContent: 'Search address (POST)' })); src.appendChild(iSearch);
+            src.appendChild(el('label', { textContent: 'Download address ({md5} is replaced by the song id)' })); src.appendChild(iFiles);
+            src.appendChild(el('label', { textContent: 'Search request body ($QUERY and $PAGE are filled in)' })); src.appendChild(iBody);
+            src.appendChild(el('div', { className: 'sb-row', style: 'margin-top:8px' }, [bSave, bTest, bReset])); src.appendChild(out);
+            panel.appendChild(el('div', { className: 'sb-row' }, [el('h1', { textContent: 'SONG BROWSER' }), bClose]));
+            panel.appendChild(el('div', { className: 'sb-row' }, [tOn, tDl, sel]));
+            panel.appendChild(el('div', { className: 'sb-row' }, [inp, bGo]));
+            panel.appendChild(list); panel.appendChild(status);
+            panel.appendChild(el('div', { className: 'sb-row' }, [bSrc])); panel.appendChild(src);
+            (document.body || document.documentElement).appendChild(bb);
+            (document.body || document.documentElement).appendChild(panel);
+            ['keydown', 'keyup', 'keypress'].forEach(function (n) { panel.addEventListener(n, function (e) { e.stopPropagation(); }); });
+            ['pointerdown', 'touchstart', 'mousedown'].forEach(function (n) { bb.addEventListener(n, function (e) { e.stopPropagation(); }, { passive: true }); });
+
+            function say(t) { status.textContent = t; }
+            function mb(n) { return (n / 1048576).toFixed(1) + ' MB'; }
+            function sorted(a) { var c = a.slice(); if (sel.value === 'az') c.sort(function (x, y) { return x.name.toLowerCase() < y.name.toLowerCase() ? -1 : x.name.toLowerCase() > y.name.toLowerCase() ? 1 : 0; });
+              else c.sort(function (x, y) { return (y.t || y.added || 0) - (x.t || x.added || 0); }); return c; }
+            function row(it, isSaved) {
+              var b = el('button', { textContent: isSaved ? 'DELETE' : (saved[it.md5] ? 'SAVED' : 'DOWNLOAD') });
+              if (!isSaved && saved[it.md5]) b.disabled = true;
+              b.onclick = async function () {
+                b.disabled = true;
+                try {
+                  if (isSaved) { await removeSong(it.md5); delete saved[it.md5]; say('Deleted ' + it.name); await sync(); await show(); }
+                  else { b.textContent = '...'; say('Downloading ' + it.name + '...'); var m = await fetchSong(it, say); saved[it.md5] = m; b.textContent = 'SAVED'; say('Saved ' + it.name + ' (' + mb(m.size) + '). Find it under Downloaded Songs.'); await sync(); }
+                } catch (e) { b.disabled = false; b.textContent = isSaved ? 'DELETE' : 'DOWNLOAD'; say('Failed: ' + (e && e.message || e)); }
+              };
+              var sub = [it.artist, it.album, it.year].filter(Boolean).join('  -  ');
+              var line2 = (it.charter ? 'Charted by ' + it.charter : '') + (it.size ? (it.charter ? '  -  ' : '') + mb(it.size) : '') + (isSaved ? (it.ready ? '  -  Ready to play' : '  -  Not playable') : '');
+              return el('div', { className: 'sb-item' }, [el('div', { className: 't' }, [el('div', { className: 'n', textContent: it.name }), el('div', { className: 'a', textContent: sub }), el('div', { className: 'a', textContent: line2 })]), b]);
+            }
+            async function show() {
+              tOn.className = tab === 'online' ? 'on' : ''; tDl.className = tab === 'downloaded' ? 'on' : '';
+              bGo.textContent = tab === 'online' ? 'SEARCH' : 'FILTER'; inp.placeholder = tab === 'online' ? 'Search songs or artists' : 'Filter downloaded songs';
+              list.textContent = '';
+              if (tab === 'online') {
+                sorted(results).forEach(function (it) { list.appendChild(row(it, false)); });
+                if (more) { var bm = el('button', { textContent: 'MORE', style: 'margin:10px 0;width:100%' }); bm.onclick = function () { load(false); }; list.appendChild(bm); }
+                if (!results.length && !busy) list.appendChild(el('div', { style: 'padding:14px 2px;opacity:.8', textContent: 'No songs yet. Tap SEARCH.' }));
+              } else {
+                var a = await listSaved(); a.forEach(function (m) { saved[m.md5] = m; });
+                var f = inp.value.trim().toLowerCase();
+                a = a.filter(function (m) { return !f || (m.name + ' ' + m.artist + ' ' + m.album).toLowerCase().indexOf(f) >= 0; });
+                sorted(a).forEach(function (m) { list.appendChild(row(m, true)); });
+                if (!a.length) list.appendChild(el('div', { style: 'padding:14px 2px;opacity:.8', textContent: 'No downloaded songs.' }));
+                say(a.length + ' downloaded');
+              }
+            }
+            async function load(fresh) {
+              if (busy) return; busy = true; bGo.disabled = true;
+              if (fresh) { page = 1; results = []; }
+              say('Searching...');
+              try {
+                var r = await search(inp.value.trim(), page);
+                var seen = {}; results.forEach(function (x) { seen[x.md5] = 1; });
+                r.forEach(function (x) { if (!seen[x.md5]) results.push(x); });
+                more = r.length >= 20; page++;
+                say(results.length ? results.length + ' songs' : 'No songs found');
+              } catch (e) {
+                var m = String(e && e.message || e);
+                say('Search failed: ' + m + (/TypeError|Failed to fetch|Load failed/i.test(m) ? ' (network, or the site blocks apps: see SOURCE > TEST SOURCE)' : ''));
+              }
+              busy = false; bGo.disabled = false; await show();
+            }
+            async function test() {
+              out.textContent = 'Testing...'; var o = '';
+              cfg.search = iSearch.value.trim(); cfg.files = iFiles.value.trim(); cfg.body = iBody.value;
+              var tries = [cfg.body]; if (cfg.body === DEF.body) tries.push(BODY2);
+              for (var i = 0; i < tries.length; i++) {
+                o += '--- attempt ' + (i + 1) + ' ---\nPOST ' + cfg.search + '\nbody: ' + tries[i].replace('$QUERY', 'test').replace('$PAGE', '1') + '\n';
+                try {
+                  var r = await post(tries[i], 'test', 1);
+                  o += 'status: ' + r.status + '  type: ' + r.ctype + '\nbytes: ' + r.text.length + '\n';
+                  try { var p = parse(JSON.parse(r.text)); o += 'songs found: ' + p.length + (p[0] ? '\nfirst: ' + p[0].name + ' / ' + p[0].artist + ' / ' + p[0].md5 : '') + '\n'; } catch (e) { o += 'not readable as song list: ' + e.message + '\n'; }
+                  o += 'raw: ' + r.text.slice(0, 900) + '\n';
+                  if (r.ok) break;
+                } catch (e) { o += 'ERROR: ' + (e && e.name) + ': ' + (e && e.message) + '\n(this usually means no internet, or the site does not allow requests from an app page: CORS)\n'; }
+              }
+              out.textContent = o;
+            }
+            tOn.onclick = function () { tab = 'online'; show(); if (!results.length) load(true); };
+            tDl.onclick = function () { tab = 'downloaded'; show(); };
+            bGo.onclick = function () { if (tab === 'online') load(true); else show(); };
+            inp.onkeydown = function (e) { if (e.key === 'Enter') { inp.blur(); bGo.onclick(); } };
+            sel.onchange = function () { show(); };
+            bSrc.onclick = function () { src.style.display = src.style.display === 'block' ? 'none' : 'block'; };
+            bSave.onclick = function () { cfg.search = iSearch.value.trim() || DEF.search; cfg.files = iFiles.value.trim() || DEF.files; cfg.body = iBody.value.trim() || DEF.body; saveCfg(); out.textContent = 'Source saved.'; };
+            bReset.onclick = function () { cfg = { search: DEF.search, files: DEF.files, body: DEF.body }; iSearch.value = cfg.search; iFiles.value = cfg.files; iBody.value = cfg.body; saveCfg(); out.textContent = 'Reset to the default source.'; };
+            bTest.onclick = test;
+            bClose.onclick = function () { panel.style.display = 'none'; };
+            bb.addEventListener('click', function () {
+              panel.style.display = 'flex'; listSaved().then(function (a) { a.forEach(function (m) { saved[m.md5] = m; }); show(); if (tab === 'online' && !results.length) load(true); });
+            });
+
+            // ---------- playing downloaded songs ----------
+            // The game's own song data is what the converter produces, so a downloaded song is put in the library as an
+            // ordinary song (a placeholder for its two game files), its chart is placed in the game's chart cache, and the
+            // game's audio and preview loaders are wrapped so that they read the stored .sng instead of the game files.
+            var lastLib = null, infos = {}, syncing = false, syncAgain = false;
+            var FILES = { pak: { size: 0, name: 'downloaded song' }, fsb: { size: 0, name: 'downloaded song' } };
+            function tuningNow() { var t = null; try { t = library && library.tuning; } catch (e) {} if (!t) { try { t = FALLBACK_TUNING; } catch (e) {} } return t || {}; }
+            function infoFor(m, rec) {
+              var i = infos[m.md5];
+              if (!i) i = infos[m.md5] = { key: 1000000000 + (parseInt(m.md5.slice(0, 7), 16) || 0), name: 'custom_' + m.md5.toLowerCase(), pak: FILES.pak, fsb: FILES.fsb, custom: true, md5: m.md5, bandVol: 0, guitarVol: 0 };
+              i.title = m.name; i.artist = m.artist || ''; i.year = m.year || ''; i.bass = !!m.bass; i.hasRhythmTrack = !m.bass;
+              i.previewStart = rec && Number(rec.preview) > 0 ? Number(rec.preview) : 0;
+              return i;
+            }
+            function chartReady(rec) {
+              var data = rec.data, t = tuningNow();
+              try { SNG.finalizeHopos(data, GH3.buildChart, t.hmScale, t.susShorten); }
+              catch (e) { Object.keys(data.parts).forEach(function (p) { Object.keys(data.parts[p]).forEach(function (d) { var r = data.parts[p][d].raw; for (var k = 2; k < r.length; k += 3) r[k] &= 31; }); }); }
+              data.cues = { anim: [], cameras: [], lights: [], drums: [], crowd: [], perf: [], faces: new Map(), scripts: [] };
+              return data;
+            }
+            async function chartFor(m) {
+              var rec = await getChart(m.md5);
+              if (rec && rec.data) return rec;
+              var f = await getFile(m.md5); if (!f) return null; // saved by the first version: made now from the stored file
+              var conv = convert(f.buf, m.name); rec = { md5: m.md5, data: conv.data, preview: conv.preview };
+              await tx('readwrite', function (mm, ff, c) { c.put(rec); mm.put(Object.assign({}, m, { bass: conv.bass, ready: true })); });
+              m.bass = conv.bass; m.ready = true; return rec;
+            }
+            async function sync() {
+              if (!library) return;
+              if (syncing) { syncAgain = true; return; }
+              syncing = true;
+              try {
+                do {
+                  syncAgain = false;
+                  var metas = (await listSaved()).filter(function (m) { return m && m.md5; }), songs = [];
+                  for (var n = 0; n < metas.length; n++) {
+                    var m = metas[n], i = null;
+                    try {
+                      var rec = await chartFor(m); if (!rec) continue;
+                      i = infoFor(m, rec);
+                      if (!songCache.has(i.name)) songCache.set(i.name, chartReady(rec));
+                      songs.push(i);
+                    } catch (e) { console.log('song browser: ' + m.name + ' cannot be played: ' + (e && e.message || e)); }
+                  }
+                  var tiers = library.tiers, at = -1; tiers.forEach(function (t, k) { if (t.custom) at = k; });
+                  if (at >= 0) tiers.splice(at, 1);
+                  if (songs.length) tiers.push({ title: 'Downloaded songs', songs: songs, tab: 'downloads', zone: '', custom: true });
+                } while (syncAgain);
+                try { if (UI.screen === 'setlist' && UI.tab === 'downloads' && !slSetTab('downloads')) slSetTab('setlist'); } catch (e) { /* the set list is rebuilt when it is next opened */ }
+                try { renderSetlist(''); } catch (e) { /* that list is not on show */ }
+              } catch (e) { console.log('song browser: sync failed: ' + (e && e.message || e)); }
+              syncing = false;
+            }
+
+            function abortErr() { var e = new Error('aborted'); e.name = 'AbortError'; return e; }
+            async function decodeStem(sng, file, actx) {
+              var u8 = sng.get(file); if (!u8) return null;
+              try { return await actx.decodeAudioData(u8.buffer); } catch (e) { return null; }
+            }
+            function mixIn(into, buf, actx) {
+              if (!into) return buf;
+              var len = Math.max(into.length, buf.length), ch = Math.max(into.numberOfChannels, buf.numberOfChannels), out = into, c, k;
+              if (len !== into.length || ch !== into.numberOfChannels) {
+                out = actx.createBuffer(ch, len, into.sampleRate);
+                for (c = 0; c < ch; c++) { var d0 = out.getChannelData(c), s0 = into.getChannelData(Math.min(c, into.numberOfChannels - 1)); for (k = 0; k < s0.length; k++) d0[k] = s0[k]; }
+              }
+              for (c = 0; c < ch; c++) { var d = out.getChannelData(c), s = buf.getChannelData(Math.min(c, buf.numberOfChannels - 1)); for (k = 0; k < s.length; k++) d[k] += s[k]; }
+              return out;
+            }
+            function pickStem(stems, prefs) { for (var i = 0; i < prefs.length; i++) for (var k = 0; k < stems.length; k++) if (stems[k].base === prefs[i]) return stems[k]; return null; }
+            async function customAudio(info, part, onProg, signal, apartRhythm) {
+              var actx = AudioEng.ensure(), say = function (f) { if (onProg) onProg(f); }; say(0);
+              var rec = await getFile(info.md5); if (!rec) throw new Error('The song file for ' + info.title + ' is no longer stored. Download it again.');
+              if (signal && signal.aborted) throw abortErr();
+              var sng = SNG.parseSng(rec.buf); rec = null; say(0.1);
+              var stems = stemList(sng).filter(function (s) { return s.base !== 'preview'; });
+              var wantR = /rhythm/.test(part), mine = pickStem(stems, wantR ? (info.bass ? ['bass', 'rhythm'] : ['rhythm', 'bass']) : ['guitar']);
+              var rhy = pickStem(stems, info.bass ? ['bass', 'rhythm'] : ['rhythm', 'bass']);
+              var apart = (info.boss || apartRhythm) && !wantR && rhy && rhy !== mine ? rhy : null;
+              var rest = stems.filter(function (s) { return s !== mine && s !== apart; }), done = 0, total = rest.length + (mine ? 1 : 0) + (apart ? 1 : 0), failed = 0;
+              function step() { done++; say(0.1 + 0.9 * done / Math.max(1, total)); }
+              var player = null, band = null, other = null, buf;
+              if (mine) { if (signal && signal.aborted) throw abortErr(); player = await decodeStem(sng, mine.file, actx); if (!player) failed++; step(); }
+              if (apart) { if (signal && signal.aborted) throw abortErr(); other = await decodeStem(sng, apart.file, actx); if (!other) failed++; step(); }
+              for (var k = 0; k < rest.length; k++) { // one stem at a time, added into the mix, so that only one is decoded in memory at once
+                if (signal && signal.aborted) throw abortErr();
+                buf = await decodeStem(sng, rest[k].file, actx); if (buf) band = mixIn(band, buf, actx); else failed++; step();
+              }
+              if (!player && !band && !other) throw new Error('This browser could not decode the audio in this song (' + stems.map(function (s) { return s.file; }).join(', ') + '). Ogg audio needs a recent iOS.');
+              return { player: player, band: band, other: other };
+            }
+            async function customPreview(info, c) {
+              var rec = await getFile(info.md5); if (!rec) return null;
+              var sng = SNG.parseSng(rec.buf), stems = stemList(sng); rec = null;
+              var pv = pickStem(stems, ['preview']);
+              if (pv) { var b = await decodeStem(sng, pv.file, c); if (b) return b; }
+              var src = pickStem(stems, ['song', 'guitar', 'rhythm', 'bass']) || stems[0]; if (!src) return null;
+              var full = await decodeStem(sng, src.file, c); if (!full) return null;
+              var from = Math.min(Math.floor((info.previewStart || 0) / 1000 * full.sampleRate), Math.max(0, full.length - 1)), n = Math.min(full.length - from, Math.floor(full.sampleRate * 25));
+              var out = c.createBuffer(full.numberOfChannels, Math.max(1, n), full.sampleRate);
+              for (var ch = 0; ch < full.numberOfChannels; ch++) out.getChannelData(ch).set(full.getChannelData(ch).subarray(from, from + n));
+              return out;
+            }
+            var origLoad = loadAudioData;
+            loadAudioData = function (info) { return info && info.custom ? customAudio.apply(null, arguments) : origLoad.apply(this, arguments); };
+            var origStart = Preview.start;
+            Preview.start = async function (info) {
+              if (!info || !info.custom) return origStart.apply(this, arguments);
+              var c = AudioEng.ctx; if (!c || c.state !== 'running') return; var job = ++this.job; this.busy = true;
+              try {
+                var buf = this.song === info ? this.buf : null;
+                if (!buf) { buf = await customPreview(info, c); if (job !== this.job || !buf) return; this.song = info; this.buf = buf; }
+                if (!this.gain) { this.gain = c.createGain(); this.gain.connect(AudioEng.master || c.destination); }
+                this.gain.gain.value = 0.9 * knobGain(settings.vBand); this.vol = 0;
+                var s = c.createBufferSource(); s.buffer = buf; s.connect(this.gain); var self = this; s.onended = function () { if (self.src === s) self.src = null; }; s.start(); this.src = s;
+              } catch (e) { /* this song plays no preview */ } finally { if (job === this.job) { this.busy = false; if (!this.src) this.bad = info; } }
+            };
+
+            var warned = false;
+            setInterval(function () {
+              var on = false;
+              try { on = UI.screen === 'setlist' && UI.flow !== 'career' && panel.style.display !== 'flex' && UI.tab === 'downloads'; }
+              catch (err) { if (!warned) { warned = true; console.log('song browser: game UI state not found: ' + err); } }
+              bb.style.display = on ? 'block' : 'none';
+              if (library && library !== lastLib) { lastLib = library; sync(); }
+            }, 250);
+          } catch (e) { console.log('song browser off: ' + e); } })();
+          /*OHW-SONGBROWSER-END*/
+          __END_SB_JS__
+          cat > patch_sb.py <<'__END_PATCH_SB__'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          A = "resize(); window.addEventListener('resize', resize); supInit(); requestAnimationFrame(frame);"
+          if s.count(A) != 1:
+              raise SystemExit('::error::song browser anchor found %d times, expected 1' % s.count(A))
+          block = open('sng.js', encoding='utf-8').read() + '\n' + open('songbrowser.js', encoding='utf-8').read() + '\n'
+          open(p, 'w', encoding='utf-8').write(s.replace(A, block + A))
+          print('patched: song browser and loader')
+          __END_PATCH_SB__
+          python3 patch_sb.py site/index.html
+          python3 - <<'__END_CHECK_SB__'
+          import re, subprocess, shutil
+          s = open('site/index.html', encoding='utf-8').read()
+          for mark in ('/*OHW-SNG-START*/', '/*OHW-SONGBROWSER-START*/'):
+              if s.count(mark) != 1:
+                  raise SystemExit('::error::%s found %d times, expected 1' % (mark, s.count(mark)))
+          m = re.search(r'/\*OHW-SNG-START\*/.*?/\*OHW-SONGBROWSER-END\*/', s, re.S)
+          open('sb_check.js', 'w', encoding='utf-8').write(m.group(0))
+          if shutil.which('node'):
+              subprocess.run(['node', '--check', 'sb_check.js'], check=True)
+              print('checked: song browser script parses')
+          print('checked: song browser and loader added once')
+          __END_CHECK_SB__
 
       - name: Save the game's touch, preview and downloads code for inspection
         if: always()
