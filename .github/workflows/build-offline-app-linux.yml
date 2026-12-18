@@ -3,7 +3,8 @@ name: Build offline web app IPA (Linux, song browser)
 # Copies a website INTO an iPhone app, so it runs with no internet.
 # Runs on a Linux runner (ubuntu-latest + Theos), so it does not wait for a Mac.
 # The app starts a tiny server on the phone (127.0.0.1) and loads the site from it.
-# Anything the build missed is fetched once and saved on the phone, then works offline.
+# Everything the page loaded during the build is inside the app. The server can also read files saved in the app's cache
+# folder (the list of the player's game files lives there), but the app has no live downloader: a file the build missed gives a 404.
 
 on:
   workflow_dispatch:
@@ -17,6 +18,10 @@ on:
       bundle_id:
         description: Bundle ID (keep it the same when updating)
         default: com.personal.gh3offline
+      allow_patch_warnings:
+        description: Build anyway if a patch no longer matches the site (normally the build stops so nothing fails quietly)
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -26,6 +31,7 @@ jobs:
       SITE_URL: ${{ inputs.site_url }}
       APP_NAME: ${{ inputs.app_name }}
       BUNDLE_ID: ${{ inputs.bundle_id }}
+      ALLOW_PATCH_WARNINGS: ${{ inputs.allow_patch_warnings }}
     steps:
       - name: Set up Theos
         uses: Randomblock1/theos-action@v1
@@ -182,8 +188,10 @@ jobs:
               files = json.load(open('site/files.json'))
           except Exception:
               files = []
+          root = os.path.realpath('site')
           for f in files:
-              q = os.path.join('site', f.get('p', ''))
+              q = os.path.realpath(os.path.join('site', str(f.get('p', ''))))
+              if not q.startswith(root + os.sep): continue # never touch anything outside the website copy
               if os.path.isfile(q):
                   os.remove(q); removed += 1
           if os.path.isfile('site/files.json'):
@@ -675,7 +683,7 @@ jobs:
               try {
                 const cn = g2.canvas, box = cn.getBoundingClientRect(), W = box.width, H = box.height, t = 'Ported to iOS by b4ttycre4se';
                 g2.save(); g2.setTransform(cn.width / W, 0, 0, cn.width / W, 0, 0); g2.globalAlpha = 0.55; g2.fillStyle = '#eadfc4'; g2.font = '600 10px -apple-system, Helvetica, sans-serif'; g2.shadowColor = 'rgba(0,0,0,0.85)'; g2.shadowBlur = 3;
-                if (H > W * 1.05) { g2.textAlign = 'center'; g2.fillText(t, W / 2, H - 8); } else { g2.textAlign = 'right'; g2.fillText(t, W - 12, H - 9); }
+                g2.textAlign = 'center'; g2.fillText(t, W / 2, H > W * 1.05 ? H - 8 : H - 9); // centred at the bottom in portrait and landscape
                 g2.restore();
               } catch (e) {}
               return r;
@@ -688,7 +696,8 @@ jobs:
               open(p, 'w', encoding='utf-8').write(s.replace(A, BLOCK + A))
               print('patched: back button and loading screens')
           __END_PATCH_BACKTAP__
-          python3 patch_backtap.py site/index.html
+          python3 patch_backtap.py site/index.html | tee patch_backtap.log
+          { echo; echo "## Back button and loading screens"; echo; sed 's/^/- /' patch_backtap.log; } >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Fix previews, touch chords and default venue
         run: |
@@ -720,7 +729,8 @@ jobs:
               "if (venues.length && !settings.iosVenueDefault && sel.querySelector('option[value=\"venue:auto\"]')) { if (!settings.bgKind || settings.bgKind === 'none' || /^venue:/.test(settings.bgKind)) settings.bgKind = 'venue:auto'; settings.iosVenueDefault = true; settings.venueAutoSet = true; saveSettings(); }")
           open(p, 'w', encoding='utf-8').write(s)
           __END_PATCH_FIXES__
-          python3 patch_fixes.py site/index.html
+          python3 patch_fixes.py site/index.html | tee patch_fixes.log
+          { echo; echo "## Previews, chords and default venue"; echo; sed 's/^/- /' patch_fixes.log; } >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Star Power button (touch)
         run: |
@@ -786,7 +796,8 @@ jobs:
               open(p, 'w', encoding='utf-8').write(s.replace(A, BLOCK + A))
               print('patched: star power button')
           __END_PATCH_STAR__
-          python3 patch_star.py site/index.html
+          python3 patch_star.py site/index.html | tee patch_star.log
+          { echo; echo "## Star Power button"; echo; sed 's/^/- /' patch_star.log; } >> "$GITHUB_STEP_SUMMARY" || true
           python3 - <<'__END_CHECK__'
           s = open('site/index.html', encoding='utf-8').read()
           for name, mark in (('star button', "b.id = 'ios-star-power'"), ('menu buttons', 'const BK = { down: null'), ('chord fix', 'function chordFinger')):
@@ -1205,7 +1216,7 @@ jobs:
               b.onclick = async function () {
                 b.disabled = true;
                 try {
-                  if (isSaved) { await removeSong(it.md5); delete saved[it.md5]; say('Deleted ' + it.name); await sync(); await show(); }
+                  if (isSaved) { await removeSong(it.md5); delete saved[it.md5]; say('Deleted ' + it.name); await sync(); await show(true); }
                   else { b.textContent = '...'; say('Downloading ' + it.name + '...'); var m = await fetchSong(it, say); saved[it.md5] = m; b.textContent = 'SAVED'; say('Saved ' + it.name + ' (' + mb(m.size) + '). Find it under Downloaded Songs.'); await sync(); }
                 } catch (e) { b.disabled = false; b.textContent = isSaved ? 'DELETE' : 'DOWNLOAD'; say('Failed: ' + (e && e.message || e)); }
               };
@@ -1213,7 +1224,8 @@ jobs:
               var line2 = (it.len > 0 ? Math.floor(it.len / 60000) + ':' + ('0' + Math.floor(it.len % 60000 / 1000)).slice(-2) + '  -  ' : '') + (it.tier >= 0 ? 'Guitar tier ' + it.tier + '  -  ' : '') + (it.charter ? 'Charted by ' + it.charter : '') + (it.size ? (it.charter ? '  -  ' : '') + mb(it.size) : '') + (isSaved ? (it.ready ? '  -  Ready to play' : '  -  Not playable') : '');
               return el('div', { className: 'sb-item' }, [el('div', { className: 't' }, [el('div', { className: 'n', textContent: it.name }), el('div', { className: 'a', textContent: sub }), el('div', { className: 'a', textContent: line2 })]), b]);
             }
-            async function show() {
+            async function show(keep) { // keep: put the list back where it was after it is rebuilt (MORE and DELETE)
+              var keepTop = keep ? list.scrollTop : 0;
               tOn.className = tab === 'online' ? 'on' : ''; tDl.className = tab === 'downloaded' ? 'on' : '';
               bGo.textContent = tab === 'online' ? 'SEARCH' : 'FILTER'; inp.placeholder = tab === 'online' ? 'Search songs or artists' : 'Filter downloaded songs';
               list.textContent = '';
@@ -1229,6 +1241,7 @@ jobs:
                 if (!a.length) list.appendChild(el('div', { style: 'padding:14px 2px;opacity:.8', textContent: 'No downloaded songs.' }));
                 say(a.length + ' downloaded');
               }
+              if (keep) list.scrollTop = keepTop;
             }
             async function load(fresh) {
               if (busy) return; busy = true; bGo.disabled = true;
@@ -1244,7 +1257,7 @@ jobs:
                 var m = String(e && e.message || e);
                 say('Search failed: ' + m + (/TypeError|Failed to fetch|Load failed/i.test(m) ? ' (network, or the site blocks apps: see SOURCE > TEST SOURCE)' : ''));
               }
-              busy = false; bGo.disabled = false; await show();
+              busy = false; bGo.disabled = false; await show(!fresh);
             }
             async function test() {
               out.textContent = 'Testing...'; var o = '';
@@ -1418,7 +1431,8 @@ jobs:
           open(p, 'w', encoding='utf-8').write(s.replace(A, block + A))
           print('patched: song browser and loader')
           __END_PATCH_SB__
-          python3 patch_sb.py site/index.html
+          python3 patch_sb.py site/index.html | tee patch_sb.log
+          { echo; echo "## Song browser and loader"; echo; sed 's/^/- /' patch_sb.log; } >> "$GITHUB_STEP_SUMMARY" || true
           python3 - <<'__END_CHECK_SB__'
           import re, subprocess, shutil
           s = open('site/index.html', encoding='utf-8').read()
@@ -1432,6 +1446,31 @@ jobs:
               print('checked: song browser script parses')
           print('checked: song browser and loader added once')
           __END_CHECK_SB__
+
+      - name: Check that every patch applied (stops the build if the site changed)
+        run: |
+          set -euo pipefail
+          cd work
+          bad=0
+          for f in patch.log patch_portrait.log patch_backtap.log patch_fixes.log patch_star.log patch_sb.log; do
+            if [ ! -f "$f" ]; then echo "::error::$f is missing, so that patch step did not run"; bad=1; continue; fi
+            if grep -q 'WARNING' "$f"; then
+              while IFS= read -r line; do echo "::error::$f: $line"; done < <(grep 'WARNING' "$f")
+              bad=1
+            fi
+          done
+          {
+            echo; echo "## Patch check"; echo
+            if [ "$bad" = 0 ]; then echo "- every patch applied";
+            else echo "- some patches did NOT apply (see the red errors in the log). The site was probably updated, so the patch text needs refreshing."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$bad" != 0 ]; then
+            if [ "$ALLOW_PATCH_WARNINGS" = "true" ]; then
+              echo "::warning::Building anyway because allow_patch_warnings is on. The app will be missing the patches listed above."
+            else
+              echo "Stopping: a patch did not match the site. Run again with allow_patch_warnings ticked to build without it."; exit 1
+            fi
+          fi
 
       - name: Save the game's touch, preview and downloads code for inspection
         if: always()
@@ -1478,7 +1517,7 @@ jobs:
           cat > app/control <<'__END_CONTROL__'
           Package: com.personal.offlineapp
           Name: OfflineApp
-          Version: 1.0.1
+          Version: 1.0.2
           Architecture: iphoneos-arm
           Description: Offline web app wrapper
           Maintainer: me
@@ -2525,14 +2564,18 @@ jobs:
             <key>CFBundleName</key><string>__NAME__</string>
             <key>CFBundleDisplayName</key><string>__NAME__</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>1.0.1</string>
-            <key>CFBundleVersion</key><string>2</string>
+            <key>CFBundleShortVersionString</key><string>1.0.2</string>
+            <key>CFBundleVersion</key><string>1.0.2</string>
             <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
             <key>LSRequiresIPhoneOS</key><true/>
             <key>MinimumOSVersion</key><string>14.0</string>
             <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
             <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
             <key>CFBundleIcons</key>
+            <dict><key>CFBundlePrimaryIcon</key>
+              <dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict>
+            </dict>
+            <key>CFBundleIcons~ipad</key>
             <dict><key>CFBundlePrimaryIcon</key>
               <dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict>
             </dict>
